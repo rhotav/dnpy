@@ -15,7 +15,6 @@ maintainers = [{name = "Utku Corbaci (rhotav)", email = "utku@rhotav.com"}]
 keywords = ["dotnet", ".net", "parser", "disassembly"]
 classifiers = [
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Natural Language :: English",
     "Programming Language :: Python :: 3",
