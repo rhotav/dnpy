@@ -7,7 +7,7 @@ Handles metadata root, stream headers, and table heap parsing according to ECMA-
 from dataclasses import dataclass
 
 from ..util.buffers import BinaryReader
-from .tokens import TokenType
+from .tokens import CodedIndexType, TokenType, coded_index_byte_size
 
 __all__ = [
     "StreamHeader",
@@ -92,12 +92,34 @@ class TableInfo:
     row_size: int
 
 
-class TableHeap:
-    """Metadata table heap parser (ECMA-335 II.24.2.6)."""
+_REDIRECT_POINTERS: dict[TokenType, TokenType] = {
+    TokenType.Field: TokenType.FieldPtr,
+    TokenType.MethodDef: TokenType.MethodPtr,
+    TokenType.Param: TokenType.ParamPtr,
+    TokenType.Event: TokenType.EventPtr,
+    TokenType.Property: TokenType.PropertyPtr,
+}
 
-    def __init__(self, data: bytes):
+
+class TableHeap:
+    """Metadata table heap parser (ECMA-335 II.24.2.6).
+
+    Both the optimized ``#~`` and the unoptimized ``#-`` streams use the same
+    on-disk row layout. The unoptimized form may add five redirection tables
+    (``FieldPtr``/``MethodPtr``/``ParamPtr``/``EventPtr``/``PropertyPtr``)
+    that map logical row IDs to physical row IDs. Callers should treat the
+    ``rid`` argument of :meth:`get_table_data` as logical; we resolve it
+    through the pointer table when present.
+    """
+
+    # HeapSizes flag bits (II.24.2.6 / EnC extensions)
+    _HAS_DELETE = 0x80
+    _HAS_EXTRA_DATA = 0x40
+
+    def __init__(self, data: bytes, optimized: bool = True):
         self.data = data
         self.reader = BinaryReader(data)
+        self.optimized = optimized
 
         # Parse table heap header
         self.reserved1 = self.reader.read_uint32()
@@ -110,6 +132,10 @@ class TableHeap:
 
         self.tables: dict[TokenType, TableInfo] = {}
         self._parse_table_info()
+
+        # ExtraData flag: an extra 4-byte field follows the row counts.
+        if self.heap_offset_sizes & self._HAS_EXTRA_DATA:
+            self.reader.read_uint32()
 
         self.table_data_offset = self.reader.position
 
@@ -127,126 +153,136 @@ class TableHeap:
                     self.reader.read_uint32()
 
     def _calculate_row_size(self, table: TokenType) -> int:
-        """Calculate the size of a row for the given table type."""
-        string_idx_size = self.string_index_size
-        guid_idx_size = self.guid_index_size
-        blob_idx_size = self.blob_index_size
+        """Calculate the size of a row for the given table type.
 
-        def table_idx_size(token_type: TokenType) -> int:
-            if token_type in self.tables:
-                row_count = self.tables[token_type].row_count
-                # Use 4 bytes if row count > 65535 (2^16 - 1)
-                return 4 if row_count > 0xFFFF else 2
-            else:
-                return 4 if (string_idx_size == 4 or blob_idx_size == 4) else 2
+        Layouts come straight from ECMA-335 II.22; coded-index widths use
+        the per-coded-index calculation so each one tracks its own table
+        list and tag-bit count.
+        """
+        s = self.string_index_size
+        g = self.guid_index_size
+        b = self.blob_index_size
 
-        def coded_idx_size() -> int:
-            max_rows = 0
-            for table_type in [
-                TokenType.TypeDef,
-                TokenType.TypeRef,
-                TokenType.MemberRef,
-                TokenType.MethodDef,
-                TokenType.Field,
-                TokenType.ModuleRef,
-            ]:
-                if table_type in self.tables:
-                    max_rows = max(max_rows, self.tables[table_type].row_count)
+        def ti(token_type: TokenType) -> int:
+            """Single-table index width (4 bytes when row_count > 0xFFFF)."""
+            row_count = (
+                self.tables[token_type].row_count
+                if token_type in self.tables
+                else 0
+            )
+            return 4 if row_count > 0xFFFF else 2
 
-            if max_rows == 0:
-                return 4 if (string_idx_size == 4 or blob_idx_size == 4) else 2
+        def ci(coded_index: CodedIndexType) -> int:
+            return self.coded_index_size(coded_index)
 
-            return 4 if max_rows > 0x3FFF else 2
+        # Redirection / EnC pointer tables (only present in `#-`).
+        if table == TokenType.FieldPtr:
+            return ti(TokenType.Field)
+        if table == TokenType.MethodPtr:
+            return ti(TokenType.MethodDef)
+        if table == TokenType.ParamPtr:
+            return ti(TokenType.Param)
+        if table == TokenType.EventPtr:
+            return ti(TokenType.Event)
+        if table == TokenType.PropertyPtr:
+            return ti(TokenType.Property)
 
         if table == TokenType.Module:
-            return (
-                2
-                + string_idx_size
-                + guid_idx_size
-                + guid_idx_size
-                + guid_idx_size
-            )
-        elif table == TokenType.TypeRef:
-            return coded_idx_size() + string_idx_size + string_idx_size
-        elif table == TokenType.TypeDef:
+            return 2 + s + g + g + g
+        if table == TokenType.TypeRef:
+            return ci(CodedIndexType.ResolutionScope) + s + s
+        if table == TokenType.TypeDef:
             return (
                 4
-                + string_idx_size
-                + string_idx_size
-                + coded_idx_size()
-                + table_idx_size(TokenType.Field)
-                + table_idx_size(TokenType.MethodDef)
+                + s
+                + s
+                + ci(CodedIndexType.TypeDefOrRef)
+                + ti(TokenType.Field)
+                + ti(TokenType.MethodDef)
             )
-        elif table == TokenType.Field:
-            return 2 + string_idx_size + blob_idx_size
-        elif table == TokenType.MethodDef:
+        if table == TokenType.Field:
+            return 2 + s + b
+        if table == TokenType.MethodDef:
+            return 4 + 2 + 2 + s + b + ti(TokenType.Param)
+        if table == TokenType.Param:
+            return 2 + 2 + s
+        if table == TokenType.InterfaceImpl:
+            return ti(TokenType.TypeDef) + ci(CodedIndexType.TypeDefOrRef)
+        if table == TokenType.MemberRef:
+            return ci(CodedIndexType.MemberRefParent) + s + b
+        if table == TokenType.Constant:  # may not be defined; guard below
+            return 2 + ci(CodedIndexType.HasConstant) + b
+        if table == TokenType.CustomAttribute:
             return (
-                4
-                + 2
-                + 2
-                + string_idx_size
-                + blob_idx_size
-                + table_idx_size(TokenType.Param)
+                ci(CodedIndexType.HasCustomAttribute)
+                + ci(CodedIndexType.CustomAttributeType)
+                + b
             )
-        elif table == TokenType.Param:
-            return 2 + 2 + string_idx_size
-        elif table == TokenType.InterfaceImpl:
-            # InterfaceImpl: Class (TypeDef index) + Interface (TypeDefOrRef coded index)
-            return table_idx_size(TokenType.TypeDef) + coded_idx_size()
-        elif table == TokenType.MemberRef:
-            return coded_idx_size() + string_idx_size + blob_idx_size
-        elif table == TokenType.CustomAttribute:
-            # CustomAttribute: Parent (coded index) + Type (coded index) + Value (blob index)
-            return coded_idx_size() + coded_idx_size() + blob_idx_size
-        elif table == TokenType.DeclSecurity:
-            # DeclSecurity: Action (2 bytes) + Parent (coded index) + PermissionSet (blob index)
-            return 2 + coded_idx_size() + blob_idx_size
-        elif table == TokenType.Assembly:
+        if table == TokenType.FieldMarshal:
+            return ci(CodedIndexType.HasFieldMarshal) + b
+        if table == TokenType.DeclSecurity:
+            return 2 + ci(CodedIndexType.HasDeclSecurity) + b
+        if table == TokenType.ClassLayout:
+            return 2 + 4 + ti(TokenType.TypeDef)
+        if table == TokenType.FieldLayout:
+            return 4 + ti(TokenType.Field)
+        if table == TokenType.StandAloneSig:
+            return b
+        if table == TokenType.EventMap:
+            return ti(TokenType.TypeDef) + ti(TokenType.Event)
+        if table == TokenType.Event:
+            return 2 + s + ci(CodedIndexType.TypeDefOrRef)
+        if table == TokenType.PropertyMap:
+            return ti(TokenType.TypeDef) + ti(TokenType.Property)
+        if table == TokenType.Property:
+            return 2 + s + b
+        if table == TokenType.MethodSemantics:
             return (
-                4
-                + 2
-                + 2
-                + 2
-                + 2
-                + 4
-                + blob_idx_size
-                + string_idx_size
-                + string_idx_size
+                2 + ti(TokenType.MethodDef) + ci(CodedIndexType.HasSemantics)
             )
-        elif table == TokenType.AssemblyRef:
+        if table == TokenType.MethodImpl:
             return (
-                2
-                + 2
-                + 2
-                + 2
-                + 4
-                + blob_idx_size
-                + string_idx_size
-                + string_idx_size
-                + blob_idx_size
+                ti(TokenType.TypeDef)
+                + ci(CodedIndexType.MethodDefOrRef)
+                + ci(CodedIndexType.MethodDefOrRef)
             )
-        elif table == TokenType.StandAloneSig:
-            # StandAloneSig: Signature (blob index)
-            return blob_idx_size
-        elif table == TokenType.PropertyMap:
-            # PropertyMap: Parent (TypeDef index) + PropertyList (Property index)
-            return table_idx_size(TokenType.TypeDef) + table_idx_size(
-                TokenType.Property
+        if table == TokenType.ModuleRef:
+            return s
+        if table == TokenType.TypeSpec:
+            return b
+        if table == TokenType.ImplMap:
+            return (
+                2 + ci(CodedIndexType.MemberForwarded) + s + ti(TokenType.ModuleRef)
             )
-        elif table == TokenType.Property:
-            # Property: Flags (2) + Name (string index) + Type (blob index)
-            return 2 + string_idx_size + blob_idx_size
-        elif table == TokenType.MethodSemantics:
-            # MethodSemantics: Semantics (2) + Method (MethodDef index) + Association (coded index)
-            return 2 + table_idx_size(TokenType.MethodDef) + coded_idx_size()
-        elif table == TokenType.TypeSpec:
-            # TypeSpec: Signature (blob index)
-            return blob_idx_size
-        elif table == TokenType.ManifestResource:
-            # ManifestResource: Offset (4) + Flags (4) + Name (string) + Implementation (coded index)
-            return 4 + 4 + string_idx_size + coded_idx_size()
-        else:
-            return 6
+        if table == TokenType.FieldRva:
+            return 4 + ti(TokenType.Field)
+        if table == TokenType.Assembly:
+            return 4 + 2 + 2 + 2 + 2 + 4 + b + s + s
+        if table == TokenType.AssemblyProcessor:
+            return 4
+        if table == TokenType.AssemblyOS:
+            return 4 + 4 + 4
+        if table == TokenType.AssemblyRef:
+            return 2 + 2 + 2 + 2 + 4 + b + s + s + b
+        if table == TokenType.AssemblyRefProcessor:
+            return 4 + ti(TokenType.AssemblyRef)
+        if table == TokenType.AssemblyRefOS:
+            return 4 + 4 + 4 + ti(TokenType.AssemblyRef)
+        if table == TokenType.File:
+            return 4 + s + b
+        if table == TokenType.ExportedType:
+            return 4 + 4 + s + s + ci(CodedIndexType.Implementation)
+        if table == TokenType.ManifestResource:
+            return 4 + 4 + s + ci(CodedIndexType.Implementation)
+        if table == TokenType.NestedClass:
+            return ti(TokenType.TypeDef) + ti(TokenType.TypeDef)
+        if table == TokenType.GenericParam:
+            return 2 + 2 + ci(CodedIndexType.TypeOrMethodDef) + s
+        if table == TokenType.MethodSpec:
+            return ci(CodedIndexType.MethodDefOrRef) + b
+        if table == TokenType.GenericParamConstraint:
+            return ti(TokenType.GenericParam) + ci(CodedIndexType.TypeDefOrRef)
+        return 6  # unknown / not modeled
 
     @property
     def string_index_size(self) -> int:
@@ -264,37 +300,92 @@ class TableHeap:
         return 4 if (self.heap_offset_sizes & 0x04) else 2
 
     def get_table_row_count(self, table: TokenType) -> int:
-        """Get the number of rows in a table."""
+        """Get the (physical) number of rows in a table."""
         info = self.tables.get(table)
         return info.row_count if info else 0
 
-    def get_table_data(self, table: TokenType, row: int) -> bytes | None:
-        """Get raw data for a specific table row (1-based indexing)."""
-        if (
-            table not in self.tables
-            or row == 0
-            or row > self.tables[table].row_count
-        ):
-            return None
+    def get_logical_row_count(self, table: TokenType) -> int:
+        """Number of logical rows visible to consumers.
 
+        For tables with a redirection pointer table (Field/MethodDef/Param/
+        Event/Property in ``#-`` streams), the logical count is the pointer
+        table's row count. Otherwise the physical count.
+        """
+        ptr = _REDIRECT_POINTERS.get(table)
+        if ptr is not None:
+            ptr_info = self.tables.get(ptr)
+            if ptr_info and ptr_info.row_count > 0:
+                return ptr_info.row_count
+        return self.get_table_row_count(table)
+
+    def resolve_logical_rid(self, table: TokenType, logical_rid: int) -> int:
+        """Translate a logical RID to a physical RID via the pointer table.
+
+        In ``#~`` (and any ``#-`` without the matching pointer table) this is
+        the identity. Returns 0 if the logical RID is out of range.
+        """
+        if logical_rid <= 0:
+            return 0
+        ptr = _REDIRECT_POINTERS.get(table)
+        if ptr is None:
+            return logical_rid
+        ptr_info = self.tables.get(ptr)
+        if ptr_info is None or ptr_info.row_count == 0:
+            return logical_rid
+        if logical_rid > ptr_info.row_count:
+            return 0
+
+        # Read the redirected RID directly from the pointer table row.
+        ptr_row = self._read_physical_row(ptr, logical_rid)
+        if ptr_row is None or len(ptr_row) < ptr_info.row_size:
+            return 0
+        return int.from_bytes(ptr_row[: ptr_info.row_size], "little")
+
+    def coded_index_size(self, coded_index: CodedIndexType) -> int:
+        """Return the on-disk byte width (2 or 4) for the given coded index."""
+        return coded_index_byte_size(coded_index, self)
+
+    def table_index_size(self, token_type: TokenType) -> int:
+        """Return the on-disk byte width for a single-table index."""
+        return 4 if self.get_table_row_count(token_type) > 0xFFFF else 2
+
+    def _physical_row_offset(self, table: TokenType) -> int:
+        """Byte offset of the first row of ``table`` within ``self.data``."""
         offset = self.table_data_offset
-
         for table_idx in range(64):
             if table_idx == table.value:
                 break
             if self.valid_mask & (1 << table_idx):
                 try:
                     tt = TokenType(table_idx)
-                    if tt in self.tables:
-                        offset += (
-                            self.tables[tt].row_count
-                            * self.tables[tt].row_size
-                        )
+                    info = self.tables.get(tt)
+                    if info is not None:
+                        offset += info.row_count * info.row_size
                 except ValueError:
                     pass
+        return offset
 
-        # Calculate row offset
-        info = self.tables[table]
-        row_offset = offset + (row - 1) * info.row_size
+    def _read_physical_row(
+        self, table: TokenType, physical_rid: int
+    ) -> bytes | None:
+        info = self.tables.get(table)
+        if info is None or physical_rid <= 0 or physical_rid > info.row_count:
+            return None
+        base = self._physical_row_offset(table)
+        start = base + (physical_rid - 1) * info.row_size
+        return self.data[start : start + info.row_size]
 
-        return self.data[row_offset : row_offset + info.row_size]
+    def get_table_data(self, table: TokenType, row: int) -> bytes | None:
+        """Get raw data for a specific table row, given a logical RID.
+
+        For tables that have a redirection pointer table in ``#-`` streams,
+        the logical RID is resolved to a physical RID first; for everything
+        else this is straight 1-based indexing.
+        """
+        if table not in self.tables or row == 0:
+            return None
+
+        physical_rid = self.resolve_logical_rid(table, row)
+        if physical_rid == 0:
+            return None
+        return self._read_physical_row(table, physical_rid)

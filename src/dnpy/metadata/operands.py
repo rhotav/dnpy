@@ -147,14 +147,90 @@ class OperandResolver:
                     pass
 
                 return self._resolve_member_ref_token(token)
-            # elif table_id == 0x2B:  # MethodSpec table TODO: Implement this
-            #    ...
+            elif table_id == 0x2B:  # MethodSpec table
+                return self._resolve_method_spec_token(token)
         except (IndexError, ValueError, AttributeError, KeyError):
             pass
 
         return ResolvedOperand(
             token, f"method(0x{token:08x})", "unresolved_method"
         )
+
+    def _resolve_method_spec_token(self, token: int) -> ResolvedOperand:
+        """Resolve a MethodSpec token (generic method instantiation, II.22.29)."""
+        try:
+            from .tokens import TokenType
+
+            if not self.table_heap:
+                return ResolvedOperand(
+                    token, f"methodspec(0x{token:08x})", "method_spec"
+                )
+
+            rid = token & 0x00FFFFFF
+            max_rid = self.table_heap.get_table_row_count(TokenType.MethodSpec)
+            if rid == 0 or rid > max_rid:
+                return ResolvedOperand(
+                    token, f"methodspec(0x{token:08x})", "method_spec"
+                )
+
+            row_data = self.table_heap.get_table_data(TokenType.MethodSpec, rid)
+            if not row_data:
+                return ResolvedOperand(
+                    token, f"methodspec(0x{token:08x})", "method_spec"
+                )
+
+            from ..util.buffers import BinaryReader
+
+            reader = BinaryReader(row_data)
+
+            # MethodSpec: Method (MethodDefOrRef coded index), Instantiation (blob)
+            from .tokens import CodedIndexType
+
+            method_coded_index = (
+                reader.read_uint32()
+                if self.module._coded_index_size(
+                    CodedIndexType.MethodDefOrRef
+                )
+                == 4
+                else reader.read_uint16()
+            )
+            instantiation_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+
+            method_token = self.module._decode_method_def_or_ref(
+                method_coded_index
+            )
+            base_resolved = None
+            if method_token is not None:
+                base_resolved = self.resolve_operand(
+                    method_token, "InlineMethod"
+                )
+
+            generic_args = "<T>"
+            if self.blob_heap and instantiation_index > 0:
+                try:
+                    generic_args = self.module._parse_generic_instantiation(
+                        instantiation_index
+                    )
+                except Exception:
+                    pass
+
+            base_value = (
+                base_resolved.resolved_value
+                if base_resolved is not None
+                else None
+            )
+            display = f"{base_value}{generic_args}" if base_value else (
+                f"methodspec(0x{token:08x}){generic_args}"
+            )
+            return ResolvedOperand(token, display, "method_spec")
+        except (IndexError, ValueError, AttributeError, KeyError):
+            return ResolvedOperand(
+                token, f"methodspec(0x{token:08x})", "method_spec"
+            )
 
     def _resolve_member_ref_token(self, token: int) -> ResolvedOperand:
         """Resolve a MemberRef token to method or field reference."""
@@ -192,9 +268,14 @@ class OperandResolver:
             # Name: String heap index
             # Signature: Blob heap index
 
+            from .tokens import CodedIndexType
+
             class_value = (
                 reader.read_uint32()
-                if self._uses_4_byte_coded_index()
+                if self.module._coded_index_size(
+                    CodedIndexType.MemberRefParent
+                )
+                == 4
                 else reader.read_uint16()
             )
 
@@ -298,9 +379,14 @@ class OperandResolver:
             # TypeNamespace: String heap index
 
             # Skip resolution scope
+            from .tokens import CodedIndexType
+
             _ = (
                 reader.read_uint32()
-                if self._uses_4_byte_coded_index()
+                if self.module._coded_index_size(
+                    CodedIndexType.ResolutionScope
+                )
+                == 4
                 else reader.read_uint16()
             )
 
@@ -350,38 +436,6 @@ class OperandResolver:
             pass
 
         return None
-
-    def _uses_4_byte_coded_index(self, coded_index_type=None) -> bool:
-        """Determine if coded indices use 4 bytes based on actual table sizes."""
-        if not self.table_heap or not hasattr(self.table_heap, "tables"):
-            # Fallback to heap size indicators
-            return (
-                self.table_heap.string_index_size == 4
-                or self.table_heap.blob_index_size == 4
-            )
-
-        # Calculate based on the largest table that could be referenced
-        max_rows = 0
-
-        # Import here to avoid circular imports
-        from .tokens import TokenType
-
-        # Get relevant tables for coded index calculation
-        relevant_tables = [
-            TokenType.TypeDef,
-            TokenType.TypeRef,
-            TokenType.MemberRef,
-            TokenType.MethodDef,
-            TokenType.Field,
-            TokenType.ModuleRef,
-            TokenType.TypeSpec,
-        ]
-
-        for table_type in relevant_tables:
-            row_count = self.table_heap.get_table_row_count(table_type)
-            max_rows = max(max_rows, row_count)
-
-        return max_rows > 0x3FFF
 
     def _resolve_field_token(self, token: int) -> ResolvedOperand:
         """Resolve a field token to field definition or reference."""
@@ -545,11 +599,11 @@ class InstructionFormatter:
         if not isinstance(instruction, Instruction):
             return str(instruction)
 
-        if instruction.operand is None:
+        if instruction.raw_operand is None:
             return f"IL_{instruction.offset:04x}: {instruction.opcode.name}"
 
         resolved = self.resolver.resolve_operand(
-            instruction.operand, instruction.opcode.operand_type.name
+            instruction.raw_operand, instruction.opcode.operand_type.name
         )
 
         return f"IL_{instruction.offset:04x}: {instruction.opcode.name} {resolved}"

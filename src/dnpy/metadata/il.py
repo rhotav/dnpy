@@ -6,7 +6,7 @@ according to ECMA-335 specifications.
 """
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .opcodes import (
@@ -200,6 +200,23 @@ class CilBody:
     instructions: list[Instruction]
     exception_handlers: list[ExceptionHandler]
 
+    _module: "Module | None" = field(default=None, repr=False)
+    _local_variables: "list | None" = field(default=None, repr=False)
+
+    @property
+    def local_variables(self) -> list:
+        """Resolved locals from the ``StandAloneSig`` referenced by
+        ``local_var_sig_tok``. Empty list if there are no locals or the
+        body was created without a Module reference.
+        """
+        if self._local_variables is None:
+            self._local_variables = (
+                self._module.resolve_local_variables(self.local_var_sig_tok)
+                if self._module is not None and self.local_var_sig_tok
+                else []
+            )
+        return self._local_variables
+
     @property
     def code_size(self) -> int:
         """Get the size of the IL code in bytes."""
@@ -286,6 +303,7 @@ class CilBodyParser:
                 local_var_sig_tok=local_var_sig_tok,
                 instructions=instructions,
                 exception_handlers=exception_handlers,
+                _module=self.module,
             )
 
         except ILParseError:
