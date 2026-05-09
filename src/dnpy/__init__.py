@@ -1,8 +1,8 @@
 """
-dnpy - A Python library for reading and writing .NET assemblies.
+dnpy - A Python library for reading .NET assemblies.
 
-This package provides tools for parsing, modifying, and writing PE/NET binaries
-with a clean, type-safe Python API.
+This package provides tools for parsing PE/NET binaries with a clean,
+type-safe Python API.
 """
 
 from .model.module import Module

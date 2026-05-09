@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dnpy"
-version = "0.1.0"
-description = "A library for reading and writing .NET modules"
+version = "1.0.0"
+description = "A library for reading .NET modules"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICEN[CS]E*"]
@@ -23,6 +23,13 @@ classifiers = [
 dependencies = [
     "pefile>=2024.8.26",
 ]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
 
 [project.urls]
 Homepage = "https://github.com/rhotav/dnpy"

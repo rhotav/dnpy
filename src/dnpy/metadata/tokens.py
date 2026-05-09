@@ -11,6 +11,11 @@ __all__ = [
     "TokenType",
     "Token",
     "CodedIndexType",
+    "CODED_INDEX_TABLES",
+    "decode_coded_index",
+    "encode_coded_index",
+    "coded_index_tag_bits",
+    "coded_index_byte_size",
 ]
 
 
@@ -28,9 +33,10 @@ class TokenType(IntEnum):
     Param = 0x08
     InterfaceImpl = 0x09
     MemberRef = 0x0A
-    DeclSecurity = 0x0B
+    Constant = 0x0B
     CustomAttribute = 0x0C
-    Permission = 0x0E
+    FieldMarshal = 0x0D
+    DeclSecurity = 0x0E
     ClassLayout = 0x0F
     FieldLayout = 0x10
     StandAloneSig = 0x11
@@ -116,7 +122,11 @@ CODED_INDEX_TABLES = {
         TokenType.TypeRef,
         TokenType.TypeSpec,
     ],
-    CodedIndexType.HasConstant: [TokenType.Field, TokenType.Param, TokenType.Property],
+    CodedIndexType.HasConstant: [
+        TokenType.Field,
+        TokenType.Param,
+        TokenType.Property,
+    ],
     CodedIndexType.HasCustomAttribute: [
         TokenType.MethodDef,
         TokenType.Field,
@@ -126,7 +136,7 @@ CODED_INDEX_TABLES = {
         TokenType.InterfaceImpl,
         TokenType.MemberRef,
         TokenType.Module,
-        TokenType.Permission,
+        TokenType.DeclSecurity,
         TokenType.Property,
         TokenType.Event,
         TokenType.StandAloneSig,
@@ -141,6 +151,12 @@ CODED_INDEX_TABLES = {
         TokenType.GenericParamConstraint,
         TokenType.MethodSpec,
     ],
+    CodedIndexType.HasFieldMarshal: [TokenType.Field, TokenType.Param],
+    CodedIndexType.HasDeclSecurity: [
+        TokenType.TypeDef,
+        TokenType.MethodDef,
+        TokenType.Assembly,
+    ],
     CodedIndexType.MemberRefParent: [
         TokenType.TypeDef,
         TokenType.TypeRef,
@@ -148,18 +164,31 @@ CODED_INDEX_TABLES = {
         TokenType.MethodDef,
         TokenType.TypeSpec,
     ],
+    CodedIndexType.HasSemantics: [TokenType.Event, TokenType.Property],
     CodedIndexType.MethodDefOrRef: [TokenType.MethodDef, TokenType.MemberRef],
+    CodedIndexType.MemberForwarded: [TokenType.Field, TokenType.MethodDef],
+    CodedIndexType.Implementation: [
+        TokenType.File,
+        TokenType.AssemblyRef,
+        TokenType.ExportedType,
+    ],
+    # CustomAttributeType has 5 slots but only 2 (MethodDef, MemberRef) are
+    # valid; ECMA-335 reserves the others. Encode the holes as None so
+    # decode reports an invalid tag rather than silently coercing.
+    CodedIndexType.CustomAttributeType: [
+        None,
+        None,
+        TokenType.MethodDef,
+        TokenType.MemberRef,
+        None,
+    ],
     CodedIndexType.ResolutionScope: [
         TokenType.Module,
         TokenType.ModuleRef,
         TokenType.AssemblyRef,
         TokenType.TypeRef,
     ],
-    CodedIndexType.Implementation: [
-        TokenType.File,
-        TokenType.AssemblyRef,
-        TokenType.ExportedType,
-    ],
+    CodedIndexType.TypeOrMethodDef: [TokenType.TypeDef, TokenType.MethodDef],
 }
 
 
@@ -169,14 +198,19 @@ def decode_coded_index(coded_index: CodedIndexType, value: int) -> Token:
         raise ValueError(f"Unknown coded index type: {coded_index}")
 
     tables = CODED_INDEX_TABLES[coded_index]
-    tag_bits_needed = (len(tables) - 1).bit_length()
+    tag_bits_needed = coded_index_tag_bits(coded_index)
     tag_bits = value & ((1 << tag_bits_needed) - 1)
     rid = value >> tag_bits_needed
 
     if tag_bits >= len(tables):
         raise ValueError(f"Invalid tag {tag_bits} for coded index {coded_index}")
 
-    return Token(tables[tag_bits], rid)
+    table = tables[tag_bits]
+    if table is None:
+        raise ValueError(
+            f"Reserved tag {tag_bits} for coded index {coded_index}"
+        )
+    return Token(table, rid)
 
 
 def encode_coded_index(coded_index: CodedIndexType, token: Token) -> int:
@@ -192,5 +226,55 @@ def encode_coded_index(coded_index: CodedIndexType, token: Token) -> int:
             f"Token table {token.table} not valid for coded index {coded_index}"
         )
 
-    tag_bits_needed = (len(tables) - 1).bit_length()
+    tag_bits_needed = coded_index_tag_bits(coded_index)
     return (token.rid << tag_bits_needed) | tag
+
+
+def coded_index_tag_bits(coded_index: CodedIndexType) -> int:
+    """Number of tag bits used by the given coded index (ECMA-335 II.24.2.6)."""
+    tables = CODED_INDEX_TABLES.get(coded_index)
+    if tables is None:
+        raise ValueError(f"Unknown coded index type: {coded_index}")
+    n = len(tables)
+    if n <= 1:
+        return 0
+    return (n - 1).bit_length()
+
+
+def coded_index_byte_size(
+    coded_index: CodedIndexType, table_row_counts
+) -> int:
+    """Return 2 or 4 — the on-disk width of this coded index in row data.
+
+    The width depends both on how many tag bits the coded index reserves
+    *and* on the maximum row count of any table it references. If
+    ``max_rows < (1 << (16 - tag_bits))`` the index fits in 2 bytes.
+
+    ``table_row_counts`` is any object exposing ``.get_table_row_count(token_type)``
+    (i.e. a ``TableHeap``) or a callable ``token_type -> int`` or a mapping.
+    """
+    tables = CODED_INDEX_TABLES.get(coded_index)
+    if tables is None:
+        raise ValueError(f"Unknown coded index type: {coded_index}")
+
+    if hasattr(table_row_counts, "get_table_row_count"):
+        get = table_row_counts.get_table_row_count
+    elif callable(table_row_counts):
+        get = table_row_counts
+    else:
+        # mapping-like
+        def get(t, _m=table_row_counts):
+            return _m.get(t, 0)
+
+    max_rows = 0
+    for table in tables:
+        if table is None:
+            continue
+        try:
+            max_rows = max(max_rows, get(table))
+        except Exception:
+            continue
+
+    tag_bits = coded_index_tag_bits(coded_index)
+    threshold = 1 << (16 - tag_bits)
+    return 4 if max_rows >= threshold else 2

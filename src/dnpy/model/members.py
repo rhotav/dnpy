@@ -16,11 +16,13 @@ __all__ = [
     "FieldAttributes",
     "MethodAttributes",
     "MethodImplAttributes",
+    "PInvokeAttributes",
     "FieldDef",
     "MethodDef",
     "PropertyDef",
     "EventDef",
     "MemberRef",
+    "ImportInfo",
 ]
 
 
@@ -93,6 +95,35 @@ class MethodAttributes(IntFlag):
     RequireSecObject = 0x8000
 
 
+class PInvokeAttributes(IntFlag):
+    """P/Invoke attributes for ImplMap.MappingFlags (ECMA-335 II.23.1.8)."""
+
+    NoMangle = 0x0001
+
+    CharSetMask = 0x0006
+    CharSetNotSpec = 0x0000
+    CharSetAnsi = 0x0002
+    CharSetUnicode = 0x0004
+    CharSetAuto = 0x0006
+
+    SupportsLastError = 0x0040
+
+    CallConvMask = 0x0700
+    CallConvWinapi = 0x0100
+    CallConvCdecl = 0x0200
+    CallConvStdcall = 0x0300
+    CallConvThiscall = 0x0400
+    CallConvFastcall = 0x0500
+
+    BestFitMask = 0x0030
+    BestFitEnabled = 0x0010
+    BestFitDisabled = 0x0020
+
+    ThrowOnUnmappableCharMask = 0x3000
+    ThrowOnUnmappableCharEnabled = 0x1000
+    ThrowOnUnmappableCharDisabled = 0x2000
+
+
 class MethodImplAttributes(IntFlag):
     """Method implementation attributes (ECMA-335 II.23.1.11)."""
 
@@ -126,6 +157,18 @@ class FieldDef:
     name: str
     signature: bytes
 
+    # Byte offset within the declaring type (FieldLayout table). Only set on
+    # fields of explicit-layout structs / unions.
+    layout_offset: int | None = None
+
+    # RVA of the field's initial data (FieldRva table). Used for static fields
+    # backed by a blob in the PE (e.g. C# array initialisers).
+    field_rva: int | None = None
+
+    # Raw NativeType blob from the FieldMarshal table. Decoding (II.23.4) is a
+    # separate concern; we expose the bytes for now.
+    marshal_info: bytes | None = None
+
     @property
     def is_public(self) -> bool:
         """Check if field is public."""
@@ -149,6 +192,27 @@ class FieldDef:
 
 
 @dataclass(slots=True)
+class ImportInfo:
+    """P/Invoke import information from the ImplMap table (ECMA-335 II.22.22)."""
+
+    flags: PInvokeAttributes
+    entry_point: str  # ImplMap.ImportName (mangled or unmangled per NoMangle)
+    module_name: str  # ModuleRef.Name pointed to by ImportScope
+
+    @property
+    def calling_convention(self) -> PInvokeAttributes:
+        return PInvokeAttributes(
+            int(self.flags) & int(PInvokeAttributes.CallConvMask)
+        )
+
+    @property
+    def char_set(self) -> PInvokeAttributes:
+        return PInvokeAttributes(
+            int(self.flags) & int(PInvokeAttributes.CharSetMask)
+        )
+
+
+@dataclass(slots=True)
 class MethodDef:
     """Method definition (ECMA-335 II.22.26)."""
 
@@ -159,6 +223,12 @@ class MethodDef:
     name: str
     signature: bytes
     param_list: Token | None = None
+
+    # P/Invoke metadata, filled in when the MethodDef appears in ImplMap.
+    import_info: ImportInfo | None = None
+
+    # Generic method parameters in declaration order (!!0, !!1, ...).
+    generic_parameters: "list" = field(default_factory=list)
 
     # lazy load
     _cil_body: "CilBody | None" = field(default=None, init=False)

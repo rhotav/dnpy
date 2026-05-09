@@ -14,9 +14,102 @@ from ..metadata.tokens import Token
 
 __all__ = [
     "TypeAttributes",
+    "GenericParamAttributes",
+    "ClassLayout",
+    "MethodImpl",
+    "GenericParam",
     "TypeDef",
     "TypeRef",
 ]
+
+
+class GenericParamAttributes(IntFlag):
+    """Generic parameter attributes (ECMA-335 II.23.1.7)."""
+
+    VarianceMask = 0x0003
+    NonVariant = 0x0000
+    Covariant = 0x0001
+    Contravariant = 0x0002
+
+    SpecialConstraintMask = 0x001C
+    ReferenceTypeConstraint = 0x0004  # `class` constraint
+    NotNullableValueTypeConstraint = 0x0008  # `struct` constraint
+    DefaultConstructorConstraint = 0x0010  # `new()` constraint
+
+
+@dataclass(frozen=True, slots=True)
+class ClassLayout:
+    """Explicit class layout (ECMA-335 II.22.8).
+
+    Present only for types whose ``flags`` include ``ExplicitLayout`` or
+    ``SequentialLayout`` and that have a row in the ClassLayout table.
+    """
+
+    packing_size: int  # bytes; 0 means "use default for the platform"
+    class_size: int  # total size in bytes; 0 means "natural"
+
+
+@dataclass(frozen=True, slots=True)
+class MethodImpl:
+    """Explicit method override (ECMA-335 II.22.27).
+
+    ``body`` is the method on the implementing type (a ``MethodDef``
+    token). ``declaration`` is the method being overridden — typically a
+    ``MemberRef`` to an interface method or a virtual base-class method.
+    """
+
+    body: Token  # MethodDefOrRef -> MethodDef or MemberRef
+    declaration: Token  # MethodDefOrRef -> MethodDef or MemberRef
+
+
+@dataclass(slots=True)
+class GenericParam:
+    """A generic type / method parameter (ECMA-335 II.22.20).
+
+    ``number`` is the zero-based index (so ``T0`` / ``!0``).
+    ``constraints`` is a list of TypeDefOrRef tokens — one per
+    GenericParamConstraint row whose Owner points back at this parameter.
+    """
+
+    token: Token  # GenericParam token
+    number: int
+    flags: GenericParamAttributes
+    name: str
+    constraints: list[Token] = field(default_factory=list)
+
+    @property
+    def is_covariant(self) -> bool:
+        return (
+            self.flags & GenericParamAttributes.VarianceMask
+        ) == GenericParamAttributes.Covariant
+
+    @property
+    def is_contravariant(self) -> bool:
+        return (
+            self.flags & GenericParamAttributes.VarianceMask
+        ) == GenericParamAttributes.Contravariant
+
+    @property
+    def has_reference_type_constraint(self) -> bool:
+        return bool(
+            self.flags & GenericParamAttributes.ReferenceTypeConstraint
+        )
+
+    @property
+    def has_value_type_constraint(self) -> bool:
+        return bool(
+            self.flags
+            & GenericParamAttributes.NotNullableValueTypeConstraint
+        )
+
+    @property
+    def has_default_ctor_constraint(self) -> bool:
+        return bool(
+            self.flags & GenericParamAttributes.DefaultConstructorConstraint
+        )
+
+    def __str__(self) -> str:
+        return self.name or f"T{self.number}"
 
 
 class TypeAttributes(IntFlag):
@@ -87,6 +180,21 @@ class TypeDef:
     methods: list["MethodDef"] = field(default_factory=list)
     properties: list["PropertyDef"] = field(default_factory=list)
     events: list["EventDef"] = field(default_factory=list)
+
+    # Implemented interfaces (TypeDefOrRef tokens from the InterfaceImpl table).
+    interfaces: list[Token] = field(default_factory=list)
+
+    # Enclosing type for nested types (TypeDef token from the NestedClass table).
+    declaring_type: Token | None = None
+
+    # Explicit packing/size from the ClassLayout table, if present.
+    class_layout: ClassLayout | None = None
+
+    # Explicit method overrides (MethodImpl rows where Class == this TypeDef).
+    method_impls: list[MethodImpl] = field(default_factory=list)
+
+    # Generic type parameters in declaration order (T0, T1, ...).
+    generic_parameters: list[GenericParam] = field(default_factory=list)
 
     @property
     def full_name(self) -> str:

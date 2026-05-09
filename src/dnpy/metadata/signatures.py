@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "SignatureParser",
+    "LocalVar",
 ]
 
 
@@ -125,9 +126,11 @@ class CorLibTypeSig(TypeSig):
 class ClassSig(TypeSig):
     """Class type signature (reference type)."""
 
-    type_def_or_ref: "TypeDef | TypeRef"
+    type_def_or_ref: "TypeDef | TypeRef | None"
 
     def __str__(self) -> str:
+        if self.type_def_or_ref is None:
+            return "class<?>"
         return self.type_def_or_ref.full_name
 
     @property
@@ -139,9 +142,11 @@ class ClassSig(TypeSig):
 class ValueTypeSig(TypeSig):
     """Value type signature."""
 
-    type_def_or_ref: "TypeDef | TypeRef"
+    type_def_or_ref: "TypeDef | TypeRef | None"
 
     def __str__(self) -> str:
+        if self.type_def_or_ref is None:
+            return "valuetype<?>"
         return self.type_def_or_ref.full_name
 
     @property
@@ -324,6 +329,24 @@ class FunctionPointerSig(TypeSig):
 
 
 @dataclass(slots=True)
+class LocalVar:
+    """A single entry in a LocalVarSig (ECMA-335 II.23.2.6).
+
+    ``type_`` is the underlying type; ``is_pinned`` corresponds to the
+    ``PINNED`` constraint and ``is_byref`` to the ``BYREF`` prefix.
+    """
+
+    type_: TypeSig
+    is_pinned: bool = False
+    is_byref: bool = False
+
+    def __str__(self) -> str:
+        prefix = "pinned " if self.is_pinned else ""
+        suffix = "&" if self.is_byref else ""
+        return f"{prefix}{self.type_}{suffix}"
+
+
+@dataclass(slots=True)
 class FieldSig:
     """Field signature."""
 
@@ -353,11 +376,29 @@ class PropertySig:
         return bool(self.calling_convention & CallingConvention.HASTHIS)
 
 
-class SignatureParser:
-    """Parser for .NET signatures from blob heap."""
+@dataclass(frozen=True, slots=True)
+class _NamedTypeRef:
+    """Lightweight stand-in returned by SignatureParser when a CLASS /
+    VALUETYPE token can be resolved to a name but the full TypeDef/TypeRef
+    object isn't readily available."""
 
-    def __init__(self, blob_heap: "BlobHeap"):
+    full_name: str
+
+    def __str__(self) -> str:
+        return self.full_name
+
+
+class SignatureParser:
+    """Parser for .NET signatures from blob heap.
+
+    Pass a ``module`` to resolve CLASS / VALUETYPE TypeDefOrRef tokens to
+    their actual ``TypeDef`` (or a name-only stand-in for TypeRef /
+    TypeSpec) so ``ClassSig`` etc. carry a real type rather than ``None``.
+    """
+
+    def __init__(self, blob_heap: "BlobHeap", module=None):
         self.blob_heap = blob_heap
+        self.module = module
         # Built-in type mappings
         self._corlib_types = {
             ElementType.VOID: VoidSig(),
@@ -382,6 +423,46 @@ class SignatureParser:
             ),
         }
 
+    def _resolve_type_token(self, coded_value: int):
+        """Resolve a TypeDefOrRef coded index from a signature.
+
+        Returns a :class:`TypeDef` when the coded index points at the
+        local TypeDef table, otherwise a :class:`_NamedTypeRef` carrying
+        the resolved full name. ``None`` if the token can't be resolved.
+        """
+        if self.module is None or coded_value == 0:
+            return None
+        from .tokens import (
+            CodedIndexType,
+            TokenType,
+            decode_coded_index,
+        )
+
+        try:
+            token = decode_coded_index(
+                CodedIndexType.TypeDefOrRef, coded_value
+            )
+        except ValueError:
+            return None
+        if token.rid == 0:
+            return None
+
+        if token.table == TokenType.TypeDef:
+            for td in self.module.types:
+                if td.token.rid == token.rid:
+                    return td
+            return None
+
+        # TypeRef / TypeSpec: fall back to a name-only stand-in via the
+        # module's existing resolver.
+        try:
+            name = self.module.resolve_token(token.to_uint32())
+        except Exception:
+            return None
+        if not name or name.startswith("0x"):
+            return None
+        return _NamedTypeRef(full_name=name)
+
     def parse_method_sig(self, blob_index: int) -> MethodSig:
         """Parse a method signature from the blob heap."""
         data = self.blob_heap.get_blob(blob_index)
@@ -403,6 +484,66 @@ class SignatureParser:
         reader = SignatureReader(data)
         return self._read_type_sig(reader)
 
+    def parse_local_var_sig(self, blob_index: int) -> list["LocalVar"]:
+        """Parse a LocalVarSig blob (ECMA-335 II.23.2.6).
+
+        Returns one :class:`LocalVar` per declared local in declaration
+        order; the i-th entry corresponds to ``ldloc i`` / ``stloc i``.
+        """
+        data = self.blob_heap.get_blob(blob_index)
+        reader = SignatureReader(data)
+
+        # First byte must be LOCAL_SIG (0x07).
+        first = reader.read_byte()
+        if first != CallingConvention.LOCAL_SIG:
+            raise ValueError(
+                f"Not a LocalVarSig (calling convention 0x{first:02x})"
+            )
+
+        count = reader.read_compressed_uint()
+        locals_: list[LocalVar] = []
+        for _ in range(count):
+            local = self._read_local_var(reader)
+            locals_.append(local)
+        return locals_
+
+    def _read_local_var(self, reader: "SignatureReader") -> "LocalVar":
+        """Read one local: { CustomMod | Constraint }* [ BYREF ] Type, or
+        TYPEDBYREF as a standalone."""
+        is_pinned = False
+        is_byref = False
+
+        while True:
+            if reader.position >= len(reader.data):
+                raise ValueError("Truncated LocalVarSig")
+            peek = reader.data[reader.position]
+            if peek == ElementType.CMOD_REQD or peek == ElementType.CMOD_OPT:
+                # Skip CustomMod: tag byte + TypeDefOrRef token.
+                reader.read_byte()
+                reader.read_type_def_or_ref_token()
+                continue
+            if peek == ElementType.PINNED:
+                reader.read_byte()
+                is_pinned = True
+                continue
+            if peek == ElementType.BYREF:
+                reader.read_byte()
+                is_byref = True
+                # BYREF is followed directly by the underlying type, no more
+                # constraint prefixes per ECMA-335.
+                break
+            if peek == ElementType.TYPEDBYREF:
+                reader.read_byte()
+                return LocalVar(
+                    type_=self._corlib_types[ElementType.TYPEDBYREF],
+                    is_pinned=is_pinned,
+                    is_byref=False,
+                )
+            break
+
+        type_sig = self._read_type_sig(reader)
+        return LocalVar(type_=type_sig, is_pinned=is_pinned, is_byref=is_byref)
+
     def _parse_method_sig_from_data(self, data: bytes) -> MethodSig:
         """Parse method signature from raw data."""
         reader = SignatureReader(data)
@@ -421,9 +562,17 @@ class SignatureParser:
         # Read return type
         return_type = self._read_type_sig(reader)
 
-        # Read parameters
+        # Read parameters; in vararg signatures a SENTINEL (0x41) byte may
+        # appear before the variadic params, separating them from the
+        # fixed ones (ECMA-335 II.23.2.2). We skip it; the existence of
+        # variadic params is already implied by the calling convention.
         params = []
         for _ in range(param_count):
+            if (
+                reader.position < len(reader.data)
+                and reader.data[reader.position] == ElementType.SENTINEL
+            ):
+                reader.read_byte()
             param_type = self._read_type_sig(reader)
             params.append(param_type)
 
@@ -474,7 +623,22 @@ class SignatureParser:
         )
 
     def _read_type_sig(self, reader: "SignatureReader") -> TypeSig:
-        """Read a type signature from the signature stream."""
+        """Read a type signature from the signature stream.
+
+        Skips any leading CMOD_REQD / CMOD_OPT custom modifier prefixes
+        (ECMA-335 II.23.2.7) before reading the actual type. We don't
+        currently surface modifiers as part of the returned ``TypeSig``;
+        they're rare and primarily relevant to round-tripping.
+        """
+        # Skip CustomMod* prefixes.
+        while reader.position < len(reader.data):
+            peek = reader.data[reader.position]
+            if peek == ElementType.CMOD_REQD or peek == ElementType.CMOD_OPT:
+                reader.read_byte()
+                reader.read_type_def_or_ref_token()
+                continue
+            break
+
         element_type = ElementType(reader.read_byte())
 
         # Handle simple types
@@ -535,10 +699,10 @@ class SignatureParser:
             generic_element = ElementType(reader.read_byte())
             if generic_element == ElementType.CLASS:
                 token = reader.read_type_def_or_ref_token()
-                generic_type = ClassSig(None)  # type: ignore
+                generic_type = ClassSig(self._resolve_type_token(token))
             elif generic_element == ElementType.VALUETYPE:
                 token = reader.read_type_def_or_ref_token()
-                generic_type = ValueTypeSig(None)  # type: ignore
+                generic_type = ValueTypeSig(self._resolve_type_token(token))
             else:
                 raise ValueError(
                     f"Invalid generic instantiation element type: {generic_element}"

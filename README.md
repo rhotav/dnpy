@@ -1,38 +1,61 @@
 # dnpy
 
-A Python library for reading ~~and writing (TODO)~~ .NET assemblies.
+A pure-Python library for parsing .NET assemblies. It reads PE files
+containing ECMA-335 metadata and CIL bytecode, and exposes them through a
+typed object model.
 
-dnpy is released under the MIT license.
+The current focus is reading. Writing assemblies back to disk is deliberately
+out of scope until the read path is fully hardened
 
 ## Installation
 
-```bash
+```
 pip install dnpy
 ```
 
-## Basic Usage
+## Quick start
 
 ```python
 from dnpy import Module
 
-# Load a .NET assembly
 module = Module.from_path("MyAssembly.exe")
 
-# Iterate through types
-for module_type in module.types:
-    print(f"Type: {module_type.full_name}")
-    
-    # Check methods
-    for method in module_type.methods:
-        print(f"  Method: {method.name}")
-        # Iterate through instructions
+if module.assembly:
+    a = module.assembly
+    print(f"{a.name} v{a.major_version}.{a.minor_version}.{a.build_number}.{a.revision_number}")
+
+for type_def in module.types:
+    print(type_def.full_name)
+    for method in type_def.methods:
+        print(f"  {method.name}")
         for instruction in method.instructions:
-            print(instruction)
+            print(f"    {instruction}")
 ```
 
-For more examples, you can look in the `examples` folder.
+`Module.from_bytes(data)` is also available for in-memory binaries.
 
 ## Documentation
 
-Documentation is being prepared. When ready, it will be available in the `docs` folder along with more Guides and API References.
+The [`docs/`](docs/) directory has longer-form material:
 
+- [Getting started](docs/getting-started.md) – installation, the first
+  script, and recipes for the most common tasks.
+- [Architecture](docs/architecture.md) – how a `Module` is layered on top
+  of the PE file, metadata streams, tables, and heaps.
+- [Walking IL](docs/walking-il.md) – the instruction stream, branch
+  targets, exception handlers, and operand resolution.
+- [API reference](docs/api-reference.md) – the public surface of the
+  `dnpy.Module`, `TypeDef`, `MethodDef`, and friends.
+
+## Out of scope
+
+The following are not implemented:
+
+- Writing or modifying assemblies
+- Reading PDB / `.pdb` symbol files
+- Strong-name signing or verification
+- Decompilation back to C#
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

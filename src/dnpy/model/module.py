@@ -8,13 +8,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..metadata.custom_attributes import CustomAttribute
 from ..metadata.il import CilBody, CilBodyParser
 from ..metadata.metadata import BinaryReader, MetadataRoot, TableHeap
 from ..metadata.streams import BlobHeap, GuidHeap, StringsHeap, UserStringHeap
-from ..metadata.tokens import Token, TokenType
+from ..metadata.tokens import (
+    CodedIndexType,
+    Token,
+    TokenType,
+    decode_coded_index,
+)
 from ..pe import DotNetPE
-from .assembly import Assembly
-from .types import TypeDef, TypeRef
+from .assembly import (
+    Assembly,
+    AssemblyAttributes,
+    AssemblyRef,
+    ExportedType,
+    FileAttributes,
+    FileRef,
+    ManifestResource,
+    ManifestResourceAttributes,
+)
+from .resolver import AssemblyResolver, RuntimeAssemblyResolver
+from .types import GenericParam, GenericParamAttributes, MethodImpl, TypeDef, TypeRef
 
 if TYPE_CHECKING:
     from .members import MethodDef
@@ -61,7 +77,18 @@ class Module:
         self._assembly: Assembly | None = None
         self._types: list[TypeDef] | None = None
         self._type_refs: list[TypeRef] | None = None
+        self._assembly_refs: "list[AssemblyRef] | None" = None
+        self._resources: "list[ManifestResource] | None" = None
+        self._custom_attributes: "list[CustomAttribute] | None" = None
+        self._custom_attributes_by_parent: "dict | None" = None
+        self._files: "list[FileRef] | None" = None
+        self._exported_types: "list[ExportedType] | None" = None
         self._operand_resolver = None
+
+        # Cross-assembly resolver. Defaults to a runtime-search resolver
+        # that knows about the loaded assembly's directory; callers can
+        # swap in their own (e.g. for a sandboxed lookup table).
+        self.assembly_resolver: "AssemblyResolver | None" = None
 
     @classmethod
     def from_path(cls, path: str | Path):
@@ -105,8 +132,10 @@ class Module:
                 stream.offset : stream.offset + stream.size
             ]
 
-            if stream.name == "#~":
-                self.table_heap = TableHeap(stream_data)
+            if stream.name in ("#~", "#-"):
+                self.table_heap = TableHeap(
+                    stream_data, optimized=(stream.name == "#~")
+                )
             elif stream.name == "#Strings":
                 self.strings_heap = StringsHeap(stream_data)
             elif stream.name == "#US":
@@ -263,6 +292,543 @@ class Module:
         )
 
     @property
+    def custom_attributes(self) -> "list[CustomAttribute]":
+        """All CustomAttribute rows from this module's metadata."""
+        if self._custom_attributes is None:
+            self._parse_custom_attributes()
+        return self._custom_attributes  # type: ignore[return-value]
+
+    def get_custom_attributes(
+        self, target_token: "int | Token"
+    ) -> "list[CustomAttribute]":
+        """All custom attributes whose Parent == ``target_token``."""
+        if self._custom_attributes_by_parent is None:
+            self._parse_custom_attributes()
+        key = (
+            target_token
+            if isinstance(target_token, int)
+            else target_token.to_uint32()
+        )
+        return list(
+            self._custom_attributes_by_parent.get(key, [])  # type: ignore[union-attr]
+        )
+
+    def _parse_custom_attributes(self) -> None:
+        """Parse the CustomAttribute table once and bucket by parent token.
+
+        ECMA-335 II.22.10 row layout:
+          Parent (HasCustomAttribute coded)
+          Type   (CustomAttributeType coded; MethodDef or MemberRef of ctor)
+          Value  (blob)
+        """
+        attrs: list[CustomAttribute] = []
+        by_parent: dict[int, list[CustomAttribute]] = {}
+        if not self.table_heap or not self.blob_heap:
+            self._custom_attributes = attrs
+            self._custom_attributes_by_parent = by_parent
+            return
+
+        row_count = self.table_heap.get_table_row_count(
+            TokenType.CustomAttribute
+        )
+        if row_count == 0:
+            self._custom_attributes = attrs
+            self._custom_attributes_by_parent = by_parent
+            return
+
+        parent_size = self.table_heap.coded_index_size(
+            CodedIndexType.HasCustomAttribute
+        )
+        type_size = self.table_heap.coded_index_size(
+            CodedIndexType.CustomAttributeType
+        )
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.CustomAttribute, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            parent_value = (
+                reader.read_uint32()
+                if parent_size == 4
+                else reader.read_uint16()
+            )
+            type_value = (
+                reader.read_uint32()
+                if type_size == 4
+                else reader.read_uint16()
+            )
+            blob_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+
+            try:
+                parent_token = decode_coded_index(
+                    CodedIndexType.HasCustomAttribute, parent_value
+                )
+            except ValueError:
+                continue
+            try:
+                ctor_token = decode_coded_index(
+                    CodedIndexType.CustomAttributeType, type_value
+                )
+            except ValueError:
+                continue
+
+            value_blob = (
+                self.blob_heap.get_blob(blob_index)
+                if blob_index > 0
+                else b""
+            )
+            type_name = self._resolve_attribute_type_name(ctor_token)
+
+            ca = CustomAttribute(
+                constructor_token=ctor_token,
+                parent_token=parent_token,
+                value=value_blob,
+                type_name=type_name,
+                _module=self,
+            )
+            attrs.append(ca)
+            by_parent.setdefault(parent_token.to_uint32(), []).append(ca)
+
+        self._custom_attributes = attrs
+        self._custom_attributes_by_parent = by_parent
+
+    def _resolve_attribute_type_name(self, ctor_token: Token) -> str:
+        """Get the declaring type name of a custom-attribute constructor.
+
+        ``ctor_token`` is either a MethodDef row in this module or a
+        MemberRef whose ``class_`` points at the attribute type.
+        """
+        try:
+            if ctor_token.table == TokenType.MethodDef:
+                owner = self._find_method_owner(ctor_token.rid)
+                return owner or ""
+            if ctor_token.table == TokenType.MemberRef:
+                ref = self.find_member_ref_by_token(ctor_token.to_uint32())
+                if ref is not None and ref.class_ is not None:
+                    name = self.resolve_token(ref.class_.to_uint32())
+                    return name if not name.startswith("0x") else ""
+        except Exception:
+            pass
+        return ""
+
+    def _lookup_constructor_sig(self, ctor_token: Token):
+        """Return the parsed MethodSig for the constructor referenced by a
+        custom-attribute row, or ``None`` if it can't be resolved.
+        """
+        from ..metadata.signatures import SignatureParser
+
+        if not self.blob_heap:
+            return None
+        parser = SignatureParser(self.blob_heap, module=self)
+
+        if ctor_token.table == TokenType.MethodDef:
+            row_data = self.table_heap.get_table_data(
+                TokenType.MethodDef, ctor_token.rid
+            )
+            if not row_data:
+                return None
+            reader = BinaryReader(row_data)
+            reader.skip(4 + 2 + 2)  # rva + impl_flags + flags
+            reader.skip(self.table_heap.string_index_size)  # name
+            sig_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+            if sig_index == 0:
+                return None
+            try:
+                return parser.parse_method_sig(sig_index)
+            except Exception:
+                return None
+
+        if ctor_token.table == TokenType.MemberRef:
+            ref = self.find_member_ref_by_token(ctor_token.to_uint32())
+            if ref is None or not ref.signature:
+                return None
+            try:
+                return parser._parse_method_sig_from_data(ref.signature)
+            except Exception:
+                return None
+
+        return None
+
+    @property
+    def resources(self) -> list[ManifestResource]:
+        """All ManifestResource rows from this module's metadata."""
+        if self._resources is None:
+            self._resources = self._parse_manifest_resources()
+        return self._resources
+
+    def _parse_manifest_resources(self) -> list[ManifestResource]:
+        """Parse the ManifestResource table (ECMA-335 II.22.24)."""
+        if not self.table_heap:
+            return []
+        row_count = self.table_heap.get_table_row_count(
+            TokenType.ManifestResource
+        )
+        if row_count == 0:
+            return []
+
+        impl_size = self.table_heap.coded_index_size(
+            CodedIndexType.Implementation
+        )
+
+        out: list[ManifestResource] = []
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.ManifestResource, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            offset = reader.read_uint32()
+            flags = reader.read_uint32()
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            impl_value = (
+                reader.read_uint32()
+                if impl_size == 4
+                else reader.read_uint16()
+            )
+
+            name = (
+                self.strings_heap.get_string(name_index)
+                if self.strings_heap
+                else ""
+            )
+            implementation: Token | None = None
+            if impl_value != 0:
+                try:
+                    decoded = decode_coded_index(
+                        CodedIndexType.Implementation, impl_value
+                    )
+                    if decoded.rid != 0:
+                        implementation = decoded
+                except ValueError:
+                    pass
+
+            out.append(
+                ManifestResource(
+                    token=Token(TokenType.ManifestResource, rid),
+                    offset=offset,
+                    flags=ManifestResourceAttributes(flags),
+                    name=name,
+                    implementation=implementation,
+                    _module=self,
+                )
+            )
+        return out
+
+    def _read_embedded_resource(self, offset: int) -> bytes | None:
+        """Extract an embedded resource at ``resources_rva + offset``.
+
+        The .NET resource section stores each embedded resource as a 4-byte
+        little-endian length followed by that many bytes (II.25.3.3).
+        """
+        if not self.pe:
+            return None
+        net = self.pe.net_header
+        if net.resources_rva == 0 or net.resources_size == 0:
+            return None
+        if offset < 0 or offset + 4 > net.resources_size:
+            return None
+
+        try:
+            header = self.pe._pe.get_data(net.resources_rva + offset, 4)
+        except Exception:
+            return None
+        if len(header) < 4:
+            return None
+        length = int.from_bytes(header, "little")
+        if length < 0 or offset + 4 + length > net.resources_size:
+            return None
+        try:
+            return self.pe._pe.get_data(
+                net.resources_rva + offset + 4, length
+            )
+        except Exception:
+            return None
+
+    def _default_assembly_resolver(self) -> AssemblyResolver:
+        """Build (and cache) a default :class:`RuntimeAssemblyResolver`."""
+        resolver = RuntimeAssemblyResolver()
+        resolver.register_owner(self)
+        self.assembly_resolver = resolver
+        return resolver
+
+    def resolve_assembly_ref(
+        self, ref: "AssemblyRef | int"
+    ) -> "Module | None":
+        """Resolve an :class:`AssemblyRef` (or its token int) to a Module.
+
+        Uses :attr:`assembly_resolver` if set, otherwise constructs a
+        :class:`RuntimeAssemblyResolver` rooted at this module's
+        directory.
+        """
+        if isinstance(ref, int):
+            rid = ref & 0xFFFFFF
+            for ar in self.assembly_refs:
+                if ar.token.rid == rid:
+                    ref = ar
+                    break
+            else:
+                return None
+        resolver = self.assembly_resolver or self._default_assembly_resolver()
+        return resolver.resolve(ref)
+
+    def follow_type_forwarder(
+        self, namespace: str, name: str
+    ) -> "tuple[Module, TypeDef] | None":
+        """If ``namespace.name`` is exported as a type forwarder from this
+        module, follow it and return ``(target_module, type_def)`` once
+        the type is found in the target assembly.
+
+        Returns ``None`` if the type isn't forwarded, the target
+        assembly can't be resolved, or the type doesn't exist there.
+        """
+        for et in self.exported_types:
+            if (
+                et.is_type_forwarder
+                and et.name == name
+                and et.namespace == namespace
+                and et.implementation is not None
+                and et.implementation.table == TokenType.AssemblyRef
+            ):
+                target = self.resolve_assembly_ref(et.implementation.rid)
+                if target is None:
+                    return None
+                # Look up the type in the target module, recursively
+                # following its own forwarders if necessary.
+                full = f"{namespace}.{name}" if namespace else name
+                td = target.find_type(full)
+                if td is not None:
+                    return target, td
+                return target.follow_type_forwarder(namespace, name)
+        return None
+
+    @property
+    def files(self) -> list[FileRef]:
+        """Sibling modules / external files of this assembly (File table)."""
+        if self._files is None:
+            self._files = self._parse_files()
+        return self._files
+
+    def _parse_files(self) -> list[FileRef]:
+        """Parse the File table (ECMA-335 II.22.19)."""
+        out: list[FileRef] = []
+        if not self.table_heap or not self.strings_heap:
+            return out
+        row_count = self.table_heap.get_table_row_count(TokenType.File)
+        if row_count == 0:
+            return out
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(TokenType.File, rid)
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            flags = reader.read_uint32()
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            hash_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+            name = self.strings_heap.get_string(name_index) or ""
+            hash_value = (
+                self.blob_heap.get_blob(hash_index)
+                if self.blob_heap and hash_index > 0
+                else None
+            )
+            out.append(
+                FileRef(
+                    token=Token(TokenType.File, rid),
+                    flags=FileAttributes(flags),
+                    name=name,
+                    hash_value=hash_value,
+                )
+            )
+        return out
+
+    @property
+    def exported_types(self) -> list[ExportedType]:
+        """ExportedType rows: type forwarders + multi-module exports."""
+        if self._exported_types is None:
+            self._exported_types = self._parse_exported_types()
+        return self._exported_types
+
+    def _parse_exported_types(self) -> list[ExportedType]:
+        """Parse the ExportedType table (ECMA-335 II.22.14)."""
+        out: list[ExportedType] = []
+        if not self.table_heap or not self.strings_heap:
+            return out
+        row_count = self.table_heap.get_table_row_count(
+            TokenType.ExportedType
+        )
+        if row_count == 0:
+            return out
+
+        impl_size = self.table_heap.coded_index_size(
+            CodedIndexType.Implementation
+        )
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.ExportedType, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            flags = reader.read_uint32()
+            type_def_id = reader.read_uint32()
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            namespace_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            impl_value = (
+                reader.read_uint32()
+                if impl_size == 4
+                else reader.read_uint16()
+            )
+
+            name = self.strings_heap.get_string(name_index) or ""
+            namespace = (
+                self.strings_heap.get_string(namespace_index)
+                if namespace_index > 0
+                else ""
+            )
+
+            implementation: Token | None = None
+            if impl_value != 0:
+                try:
+                    decoded = decode_coded_index(
+                        CodedIndexType.Implementation, impl_value
+                    )
+                    if decoded.rid != 0:
+                        implementation = decoded
+                except ValueError:
+                    pass
+
+            out.append(
+                ExportedType(
+                    token=Token(TokenType.ExportedType, rid),
+                    flags=flags,
+                    type_def_id=type_def_id,
+                    name=name,
+                    namespace=namespace,
+                    implementation=implementation,
+                )
+            )
+        return out
+
+    @property
+    def assembly_refs(self) -> list[AssemblyRef]:
+        """All AssemblyRef rows from this module's metadata."""
+        if self._assembly_refs is None:
+            self._assembly_refs = self._parse_assembly_refs()
+        return self._assembly_refs
+
+    def _parse_assembly_refs(self) -> list[AssemblyRef]:
+        """Parse the AssemblyRef table (ECMA-335 II.22.5)."""
+        if not self.table_heap:
+            return []
+
+        row_count = self.table_heap.get_table_row_count(TokenType.AssemblyRef)
+        if row_count == 0:
+            return []
+
+        refs: list[AssemblyRef] = []
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.AssemblyRef, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            major = reader.read_uint16()
+            minor = reader.read_uint16()
+            build = reader.read_uint16()
+            revision = reader.read_uint16()
+            flags = reader.read_uint32()
+            pkot_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            culture_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            hash_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+
+            name = (
+                self.strings_heap.get_string(name_index)
+                if self.strings_heap
+                else ""
+            )
+            culture = (
+                self.strings_heap.get_string(culture_index)
+                if self.strings_heap and culture_index > 0
+                else ""
+            )
+            pkot = (
+                self.blob_heap.get_blob(pkot_index)
+                if self.blob_heap and pkot_index > 0
+                else None
+            )
+            hash_value = (
+                self.blob_heap.get_blob(hash_index)
+                if self.blob_heap and hash_index > 0
+                else None
+            )
+
+            refs.append(
+                AssemblyRef(
+                    token=Token(TokenType.AssemblyRef, rid),
+                    major_version=major,
+                    minor_version=minor,
+                    build_number=build,
+                    revision_number=revision,
+                    flags=AssemblyAttributes(flags),
+                    public_key_or_token=pkot,
+                    name=name,
+                    culture=culture,
+                    hash_value=hash_value,
+                )
+            )
+        return refs
+
+    @property
     def types(self) -> list[TypeDef]:
         """Get all type definitions in this module."""
         if self._types is None:
@@ -274,7 +840,7 @@ class Module:
         if not self.table_heap:
             return []
 
-        types = []
+        types: list[TypeDef] = []
         row_count = self.table_heap.get_table_row_count(TokenType.TypeDef)
 
         for row in range(1, row_count + 1):
@@ -298,16 +864,11 @@ class Module:
             # Read extends (TypeDefOrRef coded index)
             extends_value = (
                 reader.read_uint32()
-                if self._uses_4_byte_coded_index()
+                if self._coded_index_size(CodedIndexType.TypeDefOrRef) == 4
                 else reader.read_uint16()
             )
             extends_token = None
             if extends_value != 0:
-                from ..metadata.tokens import (
-                    decode_coded_index,
-                    CodedIndexType,
-                )
-
                 extends_token = decode_coded_index(
                     CodedIndexType.TypeDefOrRef, extends_value
                 )
@@ -359,62 +920,861 @@ class Module:
 
             types.append(type_def)
 
+        types_by_rid = {td.token.rid: td for td in types}
+        self._populate_interface_impls(types_by_rid)
+        self._populate_nested_classes(types_by_rid)
+        self._populate_properties_and_events(types_by_rid)
+        self._populate_pinvoke_imports(types_by_rid)
+        self._populate_layouts_and_marshal(types_by_rid)
+        self._populate_method_impls(types_by_rid)
+        self._populate_generic_parameters(types_by_rid)
+
         return types
 
-    def _uses_4_byte_coded_index(self) -> bool:
-        """Check if coded indexes use 4 bytes based on actual table sizes."""
-        if not self.table_heap:
-            return False
+    def _populate_interface_impls(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        """Scan the InterfaceImpl table and attach interfaces to each TypeDef.
 
-        # Check the largest tables that are commonly referenced by coded indices
-        # Most coded indices use 2-3 bits for table selection, so threshold is lower
-        max_rows = 0
-        for table_type in [
-            TokenType.TypeDef,
-            TokenType.TypeRef,
-            TokenType.MemberRef,
-            TokenType.MethodDef,
-            TokenType.Field,
-        ]:
-            try:
-                rows = self.table_heap.get_table_row_count(table_type)
-                max_rows = max(max_rows, rows)
-            except Exception:
+        InterfaceImpl row (ECMA-335 II.22.23):
+          Class:     TypeDef table index
+          Interface: TypeDefOrRef coded index
+        """
+        if not self.table_heap:
+            return
+
+        row_count = self.table_heap.get_table_row_count(
+            TokenType.InterfaceImpl
+        )
+        if row_count == 0:
+            return
+
+        class_index_size = self.table_heap.table_index_size(TokenType.TypeDef)
+        iface_index_size = self.table_heap.coded_index_size(
+            CodedIndexType.TypeDefOrRef
+        )
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.InterfaceImpl, rid
+            )
+            if not row_data:
                 continue
 
-        # Use 4 bytes if any table has > 16383 rows (accounting for 2-bit encoding)
-        return max_rows > 0x3FFF
+            reader = BinaryReader(row_data)
+            class_rid = (
+                reader.read_uint32()
+                if class_index_size == 4
+                else reader.read_uint16()
+            )
+            iface_value = (
+                reader.read_uint32()
+                if iface_index_size == 4
+                else reader.read_uint16()
+            )
 
-    def _uses_4_byte_coded_index_for_member_ref(self) -> bool:
-        """Check if MemberRefParent coded indexes use 4 bytes."""
-        if not self.table_heap:
-            return False
-
-        # MemberRefParent coded index can reference:
-        # TypeDef(0), TypeRef(1), ModuleRef(2), MethodDef(3), TypeSpec(4)
-        # Uses 3 bits for table selection, so threshold is 65535/8 = 8191
-        max_rows = 0
-        for table_type in [
-            TokenType.TypeDef,
-            TokenType.TypeRef,
-            TokenType.ModuleRef,
-            TokenType.MethodDef,
-            TokenType.TypeSpec,
-        ]:
-            try:
-                rows = self.table_heap.get_table_row_count(table_type)
-                max_rows = max(max_rows, rows)
-            except Exception:
+            type_def = types_by_rid.get(class_rid)
+            if type_def is None or iface_value == 0:
                 continue
 
-        return max_rows > 8191  # Use 4 bytes if any table has > 8191 rows
+            try:
+                iface_token = decode_coded_index(
+                    CodedIndexType.TypeDefOrRef, iface_value
+                )
+            except ValueError:
+                continue
+
+            if iface_token.rid != 0:
+                type_def.interfaces.append(iface_token)
+
+    def _populate_nested_classes(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        """Scan the NestedClass table and set declaring_type on nested types.
+
+        NestedClass row (ECMA-335 II.22.32):
+          NestedClass:     TypeDef table index (the inner type)
+          EnclosingClass:  TypeDef table index (the outer type)
+        """
+        if not self.table_heap:
+            return
+
+        row_count = self.table_heap.get_table_row_count(TokenType.NestedClass)
+        if row_count == 0:
+            return
+
+        idx_size = self.table_heap.table_index_size(TokenType.TypeDef)
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.NestedClass, rid
+            )
+            if not row_data:
+                continue
+
+            reader = BinaryReader(row_data)
+            nested_rid = (
+                reader.read_uint32()
+                if idx_size == 4
+                else reader.read_uint16()
+            )
+            enclosing_rid = (
+                reader.read_uint32()
+                if idx_size == 4
+                else reader.read_uint16()
+            )
+
+            type_def = types_by_rid.get(nested_rid)
+            if type_def is None or enclosing_rid == 0:
+                continue
+
+            type_def.declaring_type = Token(TokenType.TypeDef, enclosing_rid)
+
+    def _populate_properties_and_events(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        """Parse PropertyMap/EventMap/Property/Event/MethodSemantics tables.
+
+        Layouts (ECMA-335):
+          PropertyMap (II.22.35): Parent (TypeDef idx), PropertyList (Property idx)
+          Property    (II.22.34): Flags(2), Name(string), Type(blob signature)
+          EventMap    (II.22.12): Parent (TypeDef idx), EventList (Event idx)
+          Event       (II.22.13): EventFlags(2), Name(string), EventType (TypeDefOrRef)
+          MethodSemantics (II.22.28): Semantics(2), Method(MethodDef idx),
+                                      Association (HasSemantics coded index)
+        """
+        if not self.table_heap or not self.strings_heap:
+            return
+
+        from .members import EventDef, MethodDef, PropertyDef
+
+        # First, build property_rid -> PropertyDef and event_rid -> EventDef
+        # while also linking each to its parent TypeDef via PropertyMap/EventMap.
+        properties_by_rid: dict[int, PropertyDef] = {}
+        events_by_rid: dict[int, EventDef] = {}
+
+        # Use logical row counts so EnC/`#-` streams iterate the redirected
+        # range, not the underlying physical rows.
+        property_count = self.table_heap.get_logical_row_count(
+            TokenType.Property
+        )
+        event_count = self.table_heap.get_logical_row_count(TokenType.Event)
+
+        if property_count:
+            self._populate_properties(
+                types_by_rid, properties_by_rid, property_count
+            )
+        if event_count:
+            self._populate_events(types_by_rid, events_by_rid, event_count)
+
+        # Walk MethodSemantics once and link methods.
+        if properties_by_rid or events_by_rid:
+            self._link_method_semantics(
+                types_by_rid, properties_by_rid, events_by_rid
+            )
+
+    def _populate_properties(
+        self,
+        types_by_rid: dict[int, TypeDef],
+        properties_by_rid: dict[int, "PropertyDef"],
+        property_count: int,
+    ) -> None:
+        from .members import PropertyDef
+
+        td_idx_size = self.table_heap.table_index_size(TokenType.TypeDef)
+        prop_idx_size = self.table_heap.table_index_size(TokenType.Property)
+
+        # Read PropertyMap rows in order so we can compute the [start, next_start)
+        # range for each parent.
+        map_count = self.table_heap.get_table_row_count(TokenType.PropertyMap)
+        map_rows: list[tuple[int, int]] = []  # (parent_td_rid, property_start)
+        for rid in range(1, map_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.PropertyMap, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            parent_rid = (
+                reader.read_uint32()
+                if td_idx_size == 4
+                else reader.read_uint16()
+            )
+            property_start = (
+                reader.read_uint32()
+                if prop_idx_size == 4
+                else reader.read_uint16()
+            )
+            map_rows.append((parent_rid, property_start))
+
+        # Pre-parse all Property rows.
+        for prop_rid in range(1, property_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.Property, prop_rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            flags = reader.read_uint16()
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            sig_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+            name = self.strings_heap.get_string(name_index) or ""
+            signature = (
+                self.blob_heap.get_blob(sig_index)
+                if self.blob_heap and sig_index > 0
+                else b""
+            )
+            properties_by_rid[prop_rid] = PropertyDef(
+                token=Token(TokenType.Property, prop_rid),
+                flags=flags,
+                name=name,
+                type_signature=signature,
+            )
+
+        # Attach properties to their parent types using the [start, next_start) ranges.
+        for i, (parent_rid, start) in enumerate(map_rows):
+            end = (
+                map_rows[i + 1][1]
+                if i + 1 < len(map_rows)
+                else property_count + 1
+            )
+            type_def = types_by_rid.get(parent_rid)
+            if type_def is None:
+                continue
+            for prop_rid in range(start, end):
+                prop = properties_by_rid.get(prop_rid)
+                if prop is not None:
+                    type_def.properties.append(prop)
+
+    def _populate_events(
+        self,
+        types_by_rid: dict[int, TypeDef],
+        events_by_rid: dict[int, "EventDef"],
+        event_count: int,
+    ) -> None:
+        from .members import EventDef
+
+        td_idx_size = self.table_heap.table_index_size(TokenType.TypeDef)
+        ev_idx_size = self.table_heap.table_index_size(TokenType.Event)
+        type_or_ref_size = self.table_heap.coded_index_size(
+            CodedIndexType.TypeDefOrRef
+        )
+
+        map_count = self.table_heap.get_table_row_count(TokenType.EventMap)
+        map_rows: list[tuple[int, int]] = []
+        for rid in range(1, map_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.EventMap, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            parent_rid = (
+                reader.read_uint32()
+                if td_idx_size == 4
+                else reader.read_uint16()
+            )
+            event_start = (
+                reader.read_uint32()
+                if ev_idx_size == 4
+                else reader.read_uint16()
+            )
+            map_rows.append((parent_rid, event_start))
+
+        for ev_rid in range(1, event_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.Event, ev_rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            flags = reader.read_uint16()
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            type_value = (
+                reader.read_uint32()
+                if type_or_ref_size == 4
+                else reader.read_uint16()
+            )
+            name = self.strings_heap.get_string(name_index) or ""
+            event_type: Token | None = None
+            if type_value != 0:
+                try:
+                    decoded = decode_coded_index(
+                        CodedIndexType.TypeDefOrRef, type_value
+                    )
+                    if decoded.rid != 0:
+                        event_type = decoded
+                except ValueError:
+                    pass
+
+            events_by_rid[ev_rid] = EventDef(
+                token=Token(TokenType.Event, ev_rid),
+                flags=flags,
+                name=name,
+                event_type=event_type,
+            )
+
+        for i, (parent_rid, start) in enumerate(map_rows):
+            end = (
+                map_rows[i + 1][1]
+                if i + 1 < len(map_rows)
+                else event_count + 1
+            )
+            type_def = types_by_rid.get(parent_rid)
+            if type_def is None:
+                continue
+            for ev_rid in range(start, end):
+                ev = events_by_rid.get(ev_rid)
+                if ev is not None:
+                    type_def.events.append(ev)
+
+    def _link_method_semantics(
+        self,
+        types_by_rid: dict[int, TypeDef],
+        properties_by_rid: dict[int, "PropertyDef"],
+        events_by_rid: dict[int, "EventDef"],
+    ) -> None:
+        """Link MethodSemantics rows back to their parent property / event."""
+        sem_count = self.table_heap.get_table_row_count(
+            TokenType.MethodSemantics
+        )
+        if sem_count == 0:
+            return
+
+        method_idx_size = self.table_heap.table_index_size(TokenType.MethodDef)
+        assoc_size = self.table_heap.coded_index_size(
+            CodedIndexType.HasSemantics
+        )
+
+        # Build method RID -> MethodDef lookup once.
+        methods_by_rid: dict[int, "MethodDef"] = {}
+        for type_def in types_by_rid.values():
+            for m in type_def.methods:
+                methods_by_rid[m.token.rid] = m
+
+        # Semantics flags (II.23.1.12)
+        SETTER = 0x0001
+        GETTER = 0x0002
+        OTHER = 0x0004
+        ADDON = 0x0008
+        REMOVEON = 0x0010
+        FIRE = 0x0020
+
+        for rid in range(1, sem_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.MethodSemantics, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            semantics = reader.read_uint16()
+            method_rid = (
+                reader.read_uint32()
+                if method_idx_size == 4
+                else reader.read_uint16()
+            )
+            assoc_value = (
+                reader.read_uint32()
+                if assoc_size == 4
+                else reader.read_uint16()
+            )
+
+            method = methods_by_rid.get(method_rid)
+            if method is None or assoc_value == 0:
+                continue
+
+            try:
+                assoc_token = decode_coded_index(
+                    CodedIndexType.HasSemantics, assoc_value
+                )
+            except ValueError:
+                continue
+
+            if assoc_token.table == TokenType.Property:
+                prop = properties_by_rid.get(assoc_token.rid)
+                if prop is None:
+                    continue
+                if semantics & GETTER:
+                    prop.getter = method
+                elif semantics & SETTER:
+                    prop.setter = method
+                else:
+                    prop.other_methods.append(method)
+            elif assoc_token.table == TokenType.Event:
+                ev = events_by_rid.get(assoc_token.rid)
+                if ev is None:
+                    continue
+                if semantics & ADDON:
+                    ev.add_method = method
+                elif semantics & REMOVEON:
+                    ev.remove_method = method
+                elif semantics & FIRE:
+                    ev.fire_method = method
+                else:
+                    ev.other_methods.append(method)
+
+    def _populate_generic_parameters(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        """Populate ``generic_parameters`` on TypeDef and MethodDef.
+
+        GenericParam (II.22.20):
+          Number(2), Flags(2), Owner (TypeOrMethodDef coded), Name (string)
+        GenericParamConstraint (II.22.21):
+          Owner (GenericParam idx), Constraint (TypeDefOrRef coded)
+        """
+        if not self.table_heap or not self.strings_heap:
+            return
+
+        gp_count = self.table_heap.get_table_row_count(
+            TokenType.GenericParam
+        )
+        if gp_count == 0:
+            return
+
+        owner_size = self.table_heap.coded_index_size(
+            CodedIndexType.TypeOrMethodDef
+        )
+
+        # Build lookup for MethodDefs by RID.
+        methods_by_rid: dict[int, "MethodDef"] = {}
+        for td in types_by_rid.values():
+            for m in td.methods:
+                methods_by_rid[m.token.rid] = m
+
+        params_by_rid: dict[int, GenericParam] = {}
+
+        for rid in range(1, gp_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.GenericParam, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            number = reader.read_uint16()
+            flags = reader.read_uint16()
+            owner_value = (
+                reader.read_uint32()
+                if owner_size == 4
+                else reader.read_uint16()
+            )
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            name = self.strings_heap.get_string(name_index) or ""
+
+            param = GenericParam(
+                token=Token(TokenType.GenericParam, rid),
+                number=number,
+                flags=GenericParamAttributes(flags),
+                name=name,
+            )
+            params_by_rid[rid] = param
+
+            if owner_value == 0:
+                continue
+            try:
+                owner_token = decode_coded_index(
+                    CodedIndexType.TypeOrMethodDef, owner_value
+                )
+            except ValueError:
+                continue
+
+            if owner_token.table == TokenType.TypeDef:
+                td = types_by_rid.get(owner_token.rid)
+                if td is not None:
+                    td.generic_parameters.append(param)
+            elif owner_token.table == TokenType.MethodDef:
+                m = methods_by_rid.get(owner_token.rid)
+                if m is not None:
+                    m.generic_parameters.append(param)
+
+        # Keep parameters sorted by their declared Number.
+        for td in types_by_rid.values():
+            td.generic_parameters.sort(key=lambda p: p.number)
+        for m in methods_by_rid.values():
+            m.generic_parameters.sort(key=lambda p: p.number)
+
+        # Now wire constraints in.
+        gpc_count = self.table_heap.get_table_row_count(
+            TokenType.GenericParamConstraint
+        )
+        if gpc_count == 0 or not params_by_rid:
+            return
+
+        gp_idx_size = self.table_heap.table_index_size(
+            TokenType.GenericParam
+        )
+        constraint_size = self.table_heap.coded_index_size(
+            CodedIndexType.TypeDefOrRef
+        )
+
+        for rid in range(1, gpc_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.GenericParamConstraint, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            owner_rid = (
+                reader.read_uint32()
+                if gp_idx_size == 4
+                else reader.read_uint16()
+            )
+            constraint_value = (
+                reader.read_uint32()
+                if constraint_size == 4
+                else reader.read_uint16()
+            )
+            param = params_by_rid.get(owner_rid)
+            if param is None or constraint_value == 0:
+                continue
+            try:
+                constraint_token = decode_coded_index(
+                    CodedIndexType.TypeDefOrRef, constraint_value
+                )
+            except ValueError:
+                continue
+            if constraint_token.rid != 0:
+                param.constraints.append(constraint_token)
+
+    def _populate_method_impls(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        """Walk the MethodImpl table and attach overrides to each TypeDef.
+
+        MethodImpl row (ECMA-335 II.22.27):
+          Class:             TypeDef table index
+          MethodBody:        MethodDefOrRef coded index
+          MethodDeclaration: MethodDefOrRef coded index
+        """
+        if not self.table_heap:
+            return
+
+        row_count = self.table_heap.get_table_row_count(TokenType.MethodImpl)
+        if row_count == 0:
+            return
+
+        td_idx_size = self.table_heap.table_index_size(TokenType.TypeDef)
+        method_size = self.table_heap.coded_index_size(
+            CodedIndexType.MethodDefOrRef
+        )
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.MethodImpl, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            class_rid = (
+                reader.read_uint32()
+                if td_idx_size == 4
+                else reader.read_uint16()
+            )
+            body_value = (
+                reader.read_uint32()
+                if method_size == 4
+                else reader.read_uint16()
+            )
+            decl_value = (
+                reader.read_uint32()
+                if method_size == 4
+                else reader.read_uint16()
+            )
+
+            type_def = types_by_rid.get(class_rid)
+            if type_def is None or body_value == 0 or decl_value == 0:
+                continue
+
+            try:
+                body_token = decode_coded_index(
+                    CodedIndexType.MethodDefOrRef, body_value
+                )
+                decl_token = decode_coded_index(
+                    CodedIndexType.MethodDefOrRef, decl_value
+                )
+            except ValueError:
+                continue
+
+            type_def.method_impls.append(
+                MethodImpl(body=body_token, declaration=decl_token)
+            )
+
+    def _populate_pinvoke_imports(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        """Walk the ImplMap table and attach ImportInfo to each P/Invoke MethodDef.
+
+        ImplMap (ECMA-335 II.22.22):
+          MappingFlags(2), MemberForwarded (MemberForwarded coded index),
+          ImportName (string), ImportScope (ModuleRef index)
+        """
+        if not self.table_heap or not self.strings_heap:
+            return
+
+        row_count = self.table_heap.get_table_row_count(TokenType.ImplMap)
+        if row_count == 0:
+            return
+
+        from .members import ImportInfo, PInvokeAttributes
+
+        forwarded_size = self.table_heap.coded_index_size(
+            CodedIndexType.MemberForwarded
+        )
+        moduleref_idx_size = self.table_heap.table_index_size(
+            TokenType.ModuleRef
+        )
+
+        # Build method RID -> MethodDef lookup once.
+        methods_by_rid: dict[int, "MethodDef"] = {}
+        for type_def in types_by_rid.values():
+            for m in type_def.methods:
+                methods_by_rid[m.token.rid] = m
+
+        # ModuleRef name cache.
+        module_ref_count = self.table_heap.get_table_row_count(
+            TokenType.ModuleRef
+        )
+
+        def get_module_ref_name(rid: int) -> str:
+            if rid == 0 or rid > module_ref_count:
+                return ""
+            return self._resolve_module_ref_token(rid)
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.ImplMap, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            mapping_flags = reader.read_uint16()
+            forwarded_value = (
+                reader.read_uint32()
+                if forwarded_size == 4
+                else reader.read_uint16()
+            )
+            name_index = (
+                reader.read_uint32()
+                if self.table_heap.string_index_size == 4
+                else reader.read_uint16()
+            )
+            scope_rid = (
+                reader.read_uint32()
+                if moduleref_idx_size == 4
+                else reader.read_uint16()
+            )
+
+            if forwarded_value == 0:
+                continue
+            try:
+                forwarded_token = decode_coded_index(
+                    CodedIndexType.MemberForwarded, forwarded_value
+                )
+            except ValueError:
+                continue
+
+            # Field-level P/Invoke is rare and not modelled here; skip silently.
+            if forwarded_token.table != TokenType.MethodDef:
+                continue
+
+            method = methods_by_rid.get(forwarded_token.rid)
+            if method is None:
+                continue
+
+            entry_point = self.strings_heap.get_string(name_index) or ""
+            module_name = get_module_ref_name(scope_rid)
+
+            method.import_info = ImportInfo(
+                flags=PInvokeAttributes(mapping_flags),
+                entry_point=entry_point,
+                module_name=module_name,
+            )
+
+    def _populate_layouts_and_marshal(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        """Populate ClassLayout / FieldLayout / FieldRva / FieldMarshal data.
+
+        ECMA-335 layouts:
+          ClassLayout  (II.22.8):  PackingSize(2), ClassSize(4), Parent(TypeDef)
+          FieldLayout  (II.22.16): Offset(4),                    Field(Field)
+          FieldRva     (II.22.18): RVA(4),                       Field(Field)
+          FieldMarshal (II.22.17): Parent(HasFieldMarshal coded), NativeType(blob)
+        """
+        if not self.table_heap:
+            return
+
+        # Build field RID -> FieldDef lookup once for the field-keyed tables.
+        fields_by_rid: dict[int, "FieldDef"] = {}
+        for type_def in types_by_rid.values():
+            for f in type_def.fields:
+                fields_by_rid[f.token.rid] = f
+
+        self._populate_class_layout(types_by_rid)
+        if fields_by_rid:
+            self._populate_field_layout(fields_by_rid)
+            self._populate_field_rva(fields_by_rid)
+            self._populate_field_marshal(fields_by_rid)
+
+    def _populate_class_layout(
+        self, types_by_rid: dict[int, TypeDef]
+    ) -> None:
+        from .types import ClassLayout
+
+        row_count = self.table_heap.get_table_row_count(TokenType.ClassLayout)
+        if row_count == 0:
+            return
+
+        td_idx_size = self.table_heap.table_index_size(TokenType.TypeDef)
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.ClassLayout, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            packing_size = reader.read_uint16()
+            class_size = reader.read_uint32()
+            parent_rid = (
+                reader.read_uint32()
+                if td_idx_size == 4
+                else reader.read_uint16()
+            )
+            type_def = types_by_rid.get(parent_rid)
+            if type_def is None:
+                continue
+            type_def.class_layout = ClassLayout(
+                packing_size=packing_size, class_size=class_size
+            )
+
+    def _populate_field_layout(
+        self, fields_by_rid: dict[int, "FieldDef"]
+    ) -> None:
+        row_count = self.table_heap.get_table_row_count(TokenType.FieldLayout)
+        if row_count == 0:
+            return
+
+        field_idx_size = self.table_heap.table_index_size(TokenType.Field)
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.FieldLayout, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            offset = reader.read_uint32()
+            field_rid = (
+                reader.read_uint32()
+                if field_idx_size == 4
+                else reader.read_uint16()
+            )
+            field_def = fields_by_rid.get(field_rid)
+            if field_def is not None:
+                field_def.layout_offset = offset
+
+    def _populate_field_rva(
+        self, fields_by_rid: dict[int, "FieldDef"]
+    ) -> None:
+        row_count = self.table_heap.get_table_row_count(TokenType.FieldRva)
+        if row_count == 0:
+            return
+
+        field_idx_size = self.table_heap.table_index_size(TokenType.Field)
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.FieldRva, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            rva = reader.read_uint32()
+            field_rid = (
+                reader.read_uint32()
+                if field_idx_size == 4
+                else reader.read_uint16()
+            )
+            field_def = fields_by_rid.get(field_rid)
+            if field_def is not None:
+                field_def.field_rva = rva
+
+    def _populate_field_marshal(
+        self, fields_by_rid: dict[int, "FieldDef"]
+    ) -> None:
+        row_count = self.table_heap.get_table_row_count(
+            TokenType.FieldMarshal
+        )
+        if row_count == 0 or not self.blob_heap:
+            return
+
+        parent_size = self.table_heap.coded_index_size(
+            CodedIndexType.HasFieldMarshal
+        )
+
+        for rid in range(1, row_count + 1):
+            row_data = self.table_heap.get_table_data(
+                TokenType.FieldMarshal, rid
+            )
+            if not row_data:
+                continue
+            reader = BinaryReader(row_data)
+            parent_value = (
+                reader.read_uint32()
+                if parent_size == 4
+                else reader.read_uint16()
+            )
+            blob_index = (
+                reader.read_uint32()
+                if self.table_heap.blob_index_size == 4
+                else reader.read_uint16()
+            )
+            if parent_value == 0:
+                continue
+            try:
+                parent_token = decode_coded_index(
+                    CodedIndexType.HasFieldMarshal, parent_value
+                )
+            except ValueError:
+                continue
+
+            # Param-level marshal info exists too but isn't modelled on params yet.
+            if parent_token.table != TokenType.Field:
+                continue
+
+            field_def = fields_by_rid.get(parent_token.rid)
+            if field_def is None or blob_index == 0:
+                continue
+            field_def.marshal_info = self.blob_heap.get_blob(blob_index)
+
+    def _coded_index_size(self, coded_index) -> int:
+        """Return the on-disk byte width (2 or 4) for the given coded index."""
+        if not self.table_heap:
+            return 2
+        return self.table_heap.coded_index_size(coded_index)
 
     def _uses_4_byte_table_index(self, table: TokenType) -> bool:
-        """Check if table indexes use 4 bytes."""
+        """Check if a single-table index uses 4 bytes (row count > 0xFFFF)."""
         if not self.table_heap:
             return False
-        row_count = self.table_heap.get_table_row_count(table)
-        return row_count >= 0x10000  # Use 4 bytes if more than 65535 rows
+        return self.table_heap.get_table_row_count(table) > 0xFFFF
 
     def _parse_methods_for_type(
         self, type_def: TypeDef, type_row: int
@@ -427,9 +1787,10 @@ class Module:
         method_start = type_def._method_list.rid
 
         # Determine method end - it's either the start of the next type's methods
-        # or the end of the method table
+        # or the end of the method table (logical, so MethodPtr redirection
+        # in `#-` streams stays consistent).
         method_end = (
-            self.table_heap.get_table_row_count(TokenType.MethodDef) + 1
+            self.table_heap.get_logical_row_count(TokenType.MethodDef) + 1
         )
 
         # Check if there's a next type
@@ -442,7 +1803,7 @@ class Module:
             reader.skip(self.table_heap.string_index_size)  # Skip name
             reader.skip(self.table_heap.string_index_size)  # Skip namespace
             reader.skip(
-                2 if not self._uses_4_byte_coded_index() else 4
+                self._coded_index_size(CodedIndexType.TypeDefOrRef)
             )  # Skip extends
             reader.skip(
                 2 if not self._uses_4_byte_table_index(TokenType.Field) else 4
@@ -529,9 +1890,9 @@ class Module:
         fields = []
         field_start = type_def.field_list.rid
 
-        # Determine field end - it's either the start of the next type's fields
-        # or the end of the field table
-        field_end = self.table_heap.get_table_row_count(TokenType.Field) + 1
+        # Determine field end - logical count so FieldPtr redirection in
+        # `#-` streams stays consistent.
+        field_end = self.table_heap.get_logical_row_count(TokenType.Field) + 1
 
         # Check if there's a next type
         next_type_data = self.table_heap.get_table_data(
@@ -543,7 +1904,7 @@ class Module:
             reader.skip(self.table_heap.string_index_size)  # Skip name
             reader.skip(self.table_heap.string_index_size)  # Skip namespace
             reader.skip(
-                2 if not self._uses_4_byte_coded_index() else 4
+                self._coded_index_size(CodedIndexType.TypeDefOrRef)
             )  # Skip extends
             next_field_list = (
                 reader.read_uint32()
@@ -669,7 +2030,7 @@ class Module:
         # Read class (MemberRefParent coded index)
         class_value = (
             reader.read_uint32()
-            if self._uses_4_byte_coded_index_for_member_ref()
+            if self._coded_index_size(CodedIndexType.MemberRefParent) == 4
             else reader.read_uint16()
         )
 
@@ -701,14 +2062,18 @@ class Module:
             else b""
         )
 
-        # Create MemberRef token
-        from ..metadata.tokens import Token
-
         member_token = Token(TokenType.MemberRef, rid)
 
-        # For now, skip class token decoding to avoid issues
-        # TODO: Implement proper coded index decoding later
-        class_token = None
+        class_token: Token | None = None
+        if class_value != 0:
+            try:
+                class_token = decode_coded_index(
+                    CodedIndexType.MemberRefParent, class_value
+                )
+                if class_token.rid == 0:
+                    class_token = None
+            except ValueError:
+                class_token = None
 
         return MemberRef(
             token=member_token,
@@ -745,6 +2110,43 @@ class Module:
             # IL parsing failed, return None but don't raise
             # This allows the application to continue with partial metadata
             return None
+
+    def resolve_local_variables(self, token: int) -> "list":
+        """Resolve a ``StandAloneSig`` token to a list of :class:`LocalVar`.
+
+        Used to interpret ``CilBody.local_var_sig_tok``. Returns an empty
+        list if the token is null or doesn't reference a usable signature.
+        """
+        from ..metadata.signatures import SignatureParser
+
+        if token == 0 or not self.table_heap or not self.blob_heap:
+            return []
+        table_id = (token >> 24) & 0xFF
+        rid = token & 0x00FFFFFF
+        if table_id != TokenType.StandAloneSig.value or rid == 0:
+            return []
+
+        row_data = self.table_heap.get_table_data(
+            TokenType.StandAloneSig, rid
+        )
+        if not row_data:
+            return []
+
+        reader = BinaryReader(row_data)
+        sig_index = (
+            reader.read_uint32()
+            if self.table_heap.blob_index_size == 4
+            else reader.read_uint16()
+        )
+        if sig_index == 0:
+            return []
+
+        try:
+            return SignatureParser(
+                self.blob_heap, module=self
+            ).parse_local_var_sig(sig_index)
+        except (ValueError, IndexError):
+            return []
 
     def resolve_token(self, token: int) -> str:
         """Resolve a metadata token to a human-readable string."""
@@ -825,7 +2227,10 @@ class Module:
 
                             class_token = (
                                 reader.read_uint32()
-                                if self._uses_4_byte_coded_index_for_member_ref()
+                                if self._coded_index_size(
+                                    CodedIndexType.MemberRefParent
+                                )
+                                == 4
                                 else reader.read_uint16()
                             )
 
@@ -912,6 +2317,11 @@ class Module:
                             else:
                                 return f"{signature_str}"
 
+            elif table_id == TokenType.AssemblyRef:
+                # Surface AssemblyRef tokens by their assembly name so
+                # ExportedType forwarders / scope references render
+                # readably (e.g. ``[mscorlib]``).
+                return self._resolve_assembly_ref_token(token)
             elif table_id == TokenType.TypeRef:
                 return self._resolve_type_token(token)
             elif table_id == TokenType.TypeDef:
@@ -938,7 +2348,10 @@ class Module:
                             # Read Method (MethodDefOrRef coded index)
                             method_coded_index = (
                                 reader.read_uint32()
-                                if self._uses_4_byte_coded_index()
+                                if self._coded_index_size(
+                                    CodedIndexType.MethodDefOrRef
+                                )
+                                == 4
                                 else reader.read_uint16()
                             )
 
@@ -1134,12 +2547,20 @@ class Module:
                 )
                 extends_index = (
                     reader.read_uint32()
-                    if self._uses_4_byte_coded_index()
+                    if self._coded_index_size(CodedIndexType.TypeDefOrRef) == 4
                     else reader.read_uint16()
                 )
 
-                # FIXME
-                field_list_index = reader.read_uint16()
+                field_index_size = (
+                    4
+                    if self._uses_4_byte_table_index(TokenType.Field)
+                    else 2
+                )
+                field_list_index = (
+                    reader.read_uint32()
+                    if field_index_size == 4
+                    else reader.read_uint16()
+                )
 
                 if type_rid < type_def_count:
                     next_row_data = self.table_heap.get_table_data(
@@ -1155,11 +2576,14 @@ class Module:
                             self.table_heap.string_index_size
                         )  # namespace
                         next_reader.skip(
-                            4 if self._uses_4_byte_coded_index() else 2
+                            self._coded_index_size(CodedIndexType.TypeDefOrRef)
                         )  # extends
 
-                        # FIXME
-                        next_field_list_index = next_reader.read_uint16()
+                        next_field_list_index = (
+                            next_reader.read_uint32()
+                            if field_index_size == 4
+                            else next_reader.read_uint16()
+                        )
                         field_end_index = next_field_list_index
                     else:
                         field_end_index = (
@@ -1233,15 +2657,34 @@ class Module:
                 )
                 extends_index = (
                     reader.read_uint32()
-                    if self._uses_4_byte_coded_index()
+                    if self._coded_index_size(CodedIndexType.TypeDefOrRef) == 4
                     else reader.read_uint16()
                 )
 
+                field_index_size = (
+                    4
+                    if self._uses_4_byte_table_index(TokenType.Field)
+                    else 2
+                )
+                method_index_size = (
+                    4
+                    if self._uses_4_byte_table_index(TokenType.MethodDef)
+                    else 2
+                )
+
                 # Skip field list
-                field_list_index = reader.read_uint16()
+                field_list_index = (
+                    reader.read_uint32()
+                    if field_index_size == 4
+                    else reader.read_uint16()
+                )
 
                 # Read method list
-                method_list_index = reader.read_uint16()
+                method_list_index = (
+                    reader.read_uint32()
+                    if method_index_size == 4
+                    else reader.read_uint16()
+                )
 
                 # Determine the range of methods for this type
                 if type_rid < type_def_count:
@@ -1259,11 +2702,15 @@ class Module:
                             self.table_heap.string_index_size
                         )  # namespace
                         next_reader.skip(
-                            4 if self._uses_4_byte_coded_index() else 2
+                            self._coded_index_size(CodedIndexType.TypeDefOrRef)
                         )  # extends
-                        next_reader.skip(2)  # field list
+                        next_reader.skip(field_index_size)  # field list
 
-                        next_method_list_index = next_reader.read_uint16()
+                        next_method_list_index = (
+                            next_reader.read_uint32()
+                            if method_index_size == 4
+                            else next_reader.read_uint16()
+                        )
                         method_end_index = next_method_list_index
                     else:
                         # Last type, use total method count + 1
@@ -1319,37 +2766,47 @@ class Module:
         return None
 
     def _parse_generic_instantiation(self, blob_index: int) -> str:
-        """Parse generic method instantiation signature."""
+        """Parse a MethodSpec instantiation blob (ECMA-335 II.23.2.15) and
+        format it as ``<arg1, arg2, ...>``.
+
+        Method-spec blobs start with the calling-convention byte
+        ``GENERICINST`` (0x0A) followed by GenArgCount and that many type
+        signatures.
+        """
+        if not self.blob_heap:
+            return "<T>"
         try:
-            if not self.blob_heap:
+            from ..metadata.signatures import (
+                CallingConvention,
+                ElementType,
+                SignatureParser,
+                SignatureReader,
+            )
+
+            data = self.blob_heap.get_blob(blob_index)
+            if not data or len(data) < 2:
                 return "<T>"
 
-            blob_data = self.blob_heap.get_blob(blob_index)
-            if not blob_data or len(blob_data) < 2:
-                return "<T>"
+            reader = SignatureReader(data)
+            first = reader.read_byte()
+            if first != CallingConvention.GENERICINST:
+                # Some emitters write a bare GENERICINST element type when
+                # the blob is reused as a TypeSpec; fall back to that path.
+                if first != ElementType.GENERICINST:
+                    return "<T>"
 
-            # GenericInst signature format (ECMA-335 II.23.2.12):
-            # GENERICINST (CLASS | VALUETYPE) TypeDefOrRefOrSpecEncoded GenericArgCount Type*
+            arg_count = reader.read_compressed_uint()
+            if arg_count == 0:
+                return "<>"
 
-            from ..util.buffers import BinaryReader
-
-            reader = BinaryReader(blob_data)
-
-            # First byte should be GENERICINST (0x15)
-            first_byte = reader.read_uint8()
-            if first_byte != 0x15:  # Not a GENERICINST signature
-                return "<T>"
-
-            # Read generic argument count
-            arg_count = self._read_compressed_uint(reader)
-
-            # For now, just return a simple representation
-            if arg_count == 1:
-                return "<T>"
-            else:
-                args = ", ".join(f"T{i}" for i in range(arg_count))
-                return f"<{args}>"
-
+            parser = SignatureParser(self.blob_heap, module=self)
+            args: list[str] = []
+            for _ in range(arg_count):
+                try:
+                    args.append(str(parser._read_type_sig(reader)))
+                except Exception:
+                    args.append("?")
+            return f"<{', '.join(args)}>"
         except Exception:
             return "<T>"
 
@@ -1417,12 +2874,6 @@ class Module:
             # If anything fails, return the original name
             return member_name
 
-    def _uses_4_byte_coded_index(self) -> bool:
-        """Determine if coded indices use 4 bytes (simplified version)."""
-        # For now, assume 2 bytes for most cases
-        # In a full implementation, this would be calculated based on table sizes
-        return False
-
     def _resolve_scope_token(self, token: int) -> str:
         """Helper to resolve scope tokens (ResolutionScope coded index or direct token)."""
         if token == 0:
@@ -1466,25 +2917,11 @@ class Module:
                 if not result.startswith("TypeRef_"):
                     return result
 
-            # If we got here, the specific resolution failed, use fallback for decoded token
+            # If we got here the specific resolver couldn't find a name; fall through
+            # to the generic hex placeholder rather than guessing well-known RIDs.
             decoded_token_value = resolved_token.to_uint32()
-            table_id = resolved_token.table.value
-            rid = resolved_token.rid
 
-            # Use common names for well-known AssemblyRef RIDs
             if resolved_token.table == TokenType.AssemblyRef:
-                common_assemblies = {
-                    1: "mscorlib",
-                    2: "System",
-                    3: "System.Windows.Forms",
-                    4: "System.Drawing",
-                    5: "System.Core",
-                    6: "System.Data",
-                    7: "System.Xml",
-                    8: "System.Configuration",
-                }
-                if rid in common_assemblies:
-                    return common_assemblies[rid]
                 return f"AssemblyRef_{decoded_token_value:08x}"
             elif resolved_token.table == TokenType.ModuleRef:
                 return f"ModuleRef_{decoded_token_value:08x}"
@@ -1533,22 +2970,12 @@ class Module:
                     # Culture(String index) = 2/4 bytes
                     # HashValue(Blob index) = 2/4 bytes
 
-                    # Skip version fields (8 bytes) + flags (4 bytes) = 12 bytes total
-                    reader.skip(12)
+                    # Skip versions (8) + flags (4) + PublicKeyOrToken blob index
+                    reader.skip(12 + self.table_heap.blob_index_size)
 
-                    # Don't skip the blob index - the name comes right after version/flags
-                    # Position 12 has the name string index directly
-
-                    # Read name string index
-                    string_idx_size = (
-                        4
-                        if self.strings_heap
-                        and len(self.strings_heap.data) > 65535
-                        else 2
-                    )
                     name_index = (
                         reader.read_uint32()
-                        if string_idx_size == 4
+                        if self.table_heap.string_index_size == 4
                         else reader.read_uint16()
                     )
 
@@ -1576,15 +3003,9 @@ class Module:
                     reader = BinaryReader(row_data)
 
                     # ModuleRef has just Name (string index)
-                    string_idx_size = (
-                        4
-                        if self.strings_heap
-                        and len(self.strings_heap.data) > 65535
-                        else 2
-                    )
                     name_index = (
                         reader.read_uint32()
-                        if string_idx_size == 4
+                        if self.table_heap.string_index_size == 4
                         else reader.read_uint16()
                     )
 
@@ -1614,15 +3035,9 @@ class Module:
                     # Module: Generation (2) + Name (string) + Mvid (guid) + EncId (guid) + EncBaseId (guid)
                     reader.skip(2)  # Skip Generation
 
-                    string_idx_size = (
-                        4
-                        if self.strings_heap
-                        and len(self.strings_heap.data) > 65535
-                        else 2
-                    )
                     name_index = (
                         reader.read_uint32()
-                        if string_idx_size == 4
+                        if self.table_heap.string_index_size == 4
                         else reader.read_uint16()
                     )
 
